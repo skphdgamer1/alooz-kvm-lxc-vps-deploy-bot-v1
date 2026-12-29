@@ -2,7 +2,7 @@
 # ALOOZ HOSTING - one command installer and management panel
 set -Eeuo pipefail
 
-REPO_RAW="${REPO_RAW:-https://raw.githubusercontent.com/skphdplayz/vps-deploy-bot/main}"
+REPO_RAW="${REPO_RAW:-https://raw.githubusercontent.com/skphdgamer1/alooz-kvm-lxc-vps-deploy-bot-v1/main}"
 APP=/opt/alooz
 CONF=/etc/alooz/config.env
 DATA=/var/lib/alooz
