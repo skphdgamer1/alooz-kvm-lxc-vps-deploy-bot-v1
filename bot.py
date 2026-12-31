@@ -28,6 +28,7 @@ PORT_END = int(os.environ.get("PORT_END") or 29999)
 MAX_PORTS = int(os.environ.get("MAX_PORTS") or 30)
 AUTO_TOOLS = os.environ.get("AUTO_TOOLS", "1") != "0"    # install Docker/LXC/KVM in every VPS
 AUTO_NESTED = os.environ.get("AUTO_NESTED", "1") != "0"  # give LXC VPS the host's /dev/kvm
+DEDICATED_ONLY = os.environ.get("DEDICATED_ONLY", "1") != "0"  # refuse to sell shared resources
 TOOL_LOCKS = {}  # one installer at a time per VPS
 TOOL_TASKS = set()
 BRAND = "ALOOZ HOSTING"
@@ -358,6 +359,20 @@ async def build(name, v, password):
 def disk_word():
     return "limit (not enforced)" if STORAGE == "dir" else "dedicated"
 
+def shared_reasons():
+    """Why this server cannot give fully dedicated resources (empty list = it can)."""
+    reasons = []
+    if SHARED:
+        reasons.append("CPU: only 1 physical core. At least 2 are needed (1 for the host).")
+    if STORAGE == "dir":
+        reasons.append("Disk: directory storage cannot reserve space. An LVM pool is needed (45GB+ free).")
+    return reasons
+
+async def ram_is_limited(name, ram_gb):
+    """Ask the container itself whether the kernel really applies its RAM limit."""
+    value = await guest(name, "cat /sys/fs/cgroup/memory.max")
+    return value.isdigit() and int(value) <= ram_gb * 1024 ** 3
+
 def login_text(name, v, password):
     return (f"**VPS:** `{name}` ({v['type'].upper()}, {v['os']})\n"
             f"**RAM/CPU/Disk:** {v['ram']}GB / {cores_of(v)} core / {v['disk']}GB\n"
@@ -381,6 +396,10 @@ class Alooz(commands.Bot):
     async def setup_hook(self):
         await self.tree.sync()
         expiry_watch.start()
+        if AUTO_TOOLS:
+            task = asyncio.create_task(backfill_tools())
+            TOOL_TASKS.add(task)
+            task.add_done_callback(TOOL_TASKS.discard)
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -515,6 +534,7 @@ async def reinstall(ctx, name: str, confirm: str, os_name: str = ""):
         await incus("delete", name, "--force", check=False)
         v["os"] = os_name
         v["snaps"] = []
+        v.pop("tools_ok", None)
         password = secrets.token_urlsafe(14)
         await build(name, v, password)
         log(ctx, f"reinstall {name}")
@@ -713,12 +733,43 @@ async def gameports(ctx, name: str, count: int = 1):
                 "\n".join(f"`{PUBLIC_IP}:{p}`" for p in opened), name)
 
 DOCKER_SETUP = r"""
-set -e
-command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl; } || dnf install -y -q curl
-command -v docker >/dev/null || curl -fsSL https://get.docker.com | CHANNEL=stable sh >/tmp/docker-install.log 2>&1 \
-  || { tail -n 20 /tmp/docker-install.log; exit 1; }
-systemctl enable --now docker >/dev/null 2>&1
-docker run --rm hello-world >/dev/null
+log=/tmp/docker-install.log; : >$log
+for i in $(seq 1 30); do getent hosts download.docker.com >/dev/null 2>&1 && break; sleep 2; done
+if ! command -v docker >/dev/null; then
+  if command -v apt-get >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    A="apt-get -o DPkg::Lock::Timeout=600"
+    dpkg --configure -a >>$log 2>&1
+    $A update -qq >>$log 2>&1
+    $A install -y -qq curl ca-certificates iptables >>$log 2>&1
+  else
+    dnf install -y -q curl >>$log 2>&1
+  fi
+  # official script first (two tries), then the distribution's own package
+  for try in 1 2; do
+    curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh >>$log 2>&1
+    command -v docker >/dev/null && break
+    sleep 10
+  done
+  if ! command -v docker >/dev/null; then
+    if command -v apt-get >/dev/null; then $A install -y -qq docker.io >>$log 2>&1
+    else dnf install -y -q moby-engine >>$log 2>&1; fi
+  fi
+fi
+command -v docker >/dev/null || { tail -n 15 $log; exit 1; }
+systemctl enable docker >/dev/null 2>&1
+systemctl start docker >>$log 2>&1
+works() { docker run --rm hello-world >>$log 2>&1; }
+if ! works && [ -x /usr/sbin/iptables-legacy ]; then  # kernels without nftables
+  update-alternatives --set iptables /usr/sbin/iptables-legacy >>$log 2>&1
+  systemctl reset-failed docker; systemctl restart docker >>$log 2>&1
+fi
+# last resort for kernels without overlayfs; never changes a Docker that already holds images
+if ! works && [ ! -e /etc/docker/daemon.json ] && [ -z "$(docker images -q 2>/dev/null)" ]; then
+  mkdir -p /etc/docker; echo '{"storage-driver":"vfs"}' >/etc/docker/daemon.json
+  systemctl reset-failed docker; systemctl restart docker >>$log 2>&1
+fi
+works || { tail -n 8 $log; journalctl -u docker -n 8 --no-pager; exit 1; }
 echo ALOOZ_OK
 """
 
@@ -935,7 +986,7 @@ async def ensure_tools(name):
     async with TOOL_LOCKS.setdefault(name, asyncio.Lock()):
         await auto_nested(name)
         report = await guest(name, TOOLS_CHECK)
-        missing = "Docker: no" in report or "LXC (incus): no" in report
+        missing = "Docker: yes" not in report or "LXC (incus): yes" not in report
         if "KVM: no" in report and "yes" in await guest(name, "[ -e /dev/kvm ] && echo yes"):
             missing = True
         return await install_tools(name) if missing else report
@@ -944,10 +995,24 @@ async def tools_later(name, user_id):
     """Runs after deploy, so the command does not have to wait for it."""
     try:
         report = await ensure_tools(name)
-        await dm(user_id, f"Tools in `{name}` are ready:\n{report}")
+        ready = "Docker: yes" in report and "LXC (incus): yes" in report
+        if ready and name in DB["vps"]:
+            DB["vps"][name]["tools_ok"] = True
+            save()
+        head = "are ready" if ready else "are NOT fully installed"
+        await dm(user_id, f"Tools in `{name}` {head}:\n{report}")
     except Exception as e:  # background task: report instead of losing the error
         print(f"tools in {name}: {e!r}", flush=True)
         await dm(user_id, f"Tool install in `{name}` failed. Run `devtools {name}` to try again.")
+
+async def backfill_tools():
+    await bot.wait_until_ready()
+    for name, v in list(DB["vps"].items()):
+        # VPS that would need a restart are left for their owner to run devtools
+        if v.get("tools_ok") or v.get("suspended") or (v["type"] == "lxc" and "nested" not in v):
+            continue
+        if name in DB["vps"] and await state(name) == "RUNNING":
+            await tools_later(name, v["owner"])  # one at a time, to spare the host
 
 def start_tools(name, user_id):
     if AUTO_TOOLS:
@@ -957,12 +1022,17 @@ def start_tools(name, user_id):
 
 async def install_tools(name):
     """Install Docker, LXC and (when /dev/kvm exists) KVM. Returns a short report."""
+    error = ""
     try:
         await ensure_docker(name)
     except Fail as e:
+        error = str(e)[-700:]
         print(f"docker in {name}: {e}", flush=True)
     out = await guest(name, "{ " + TOOLS_SETUP + "; } 2>&1", timeout=1800)
-    return "\n".join(l for l in out.splitlines() if l.startswith(("Docker:", "LXC", "KVM:")))
+    report = "\n".join(l for l in out.splitlines() if l.startswith(("Docker:", "LXC", "KVM:")))
+    if not report:
+        report = "Install did not finish:\n" + (out[-700:] or "(no output)")
+    return f"{report}\n{error}".strip()
 
 SSHX_START = r"""
 command -v curl >/dev/null || apt-get install -y -qq curl || dnf install -y -q curl
@@ -1065,6 +1135,8 @@ async def create(ctx, member: discord.User, name: str, vps_type: str, ram_gb: in
         raise Fail("RAM 1GB+, disk 10GB+, days 0-3650.")
     if vps_type == "kvm" and not Path("/dev/kvm").exists():
         raise Fail("This server cannot run KVM. Create an lxc type VPS instead.")
+    if DEDICATED_ONLY and shared_reasons():
+        raise Fail("This server cannot make a dedicated VPS:\n" + "\n".join(shared_reasons()))
     async with LOCK:
         if name in DB["vps"] or await state(name) != "MISSING":
             raise Fail("That name is taken.")
@@ -1080,6 +1152,9 @@ async def create(ctx, member: discord.User, name: str, vps_type: str, ram_gb: in
         await reply(ctx, f"Deploying `{name}`... this can take a few minutes.")
         password = secrets.token_urlsafe(14)
         locked = await build(name, v, password)
+        if DEDICATED_ONLY and vps_type == "lxc" and not await ram_is_limited(name, ram_gb):
+            await incus("delete", name, "--force", check=False)
+            raise Fail("The kernel of this server does not apply the RAM limit, so the VPS was removed.")
         DB["vps"][name] = v
         log(ctx, f"create {name}")
     sent = await dm(member.id, login_text(name, v, password))

@@ -96,7 +96,7 @@ configure() {
   local bind
   bind=$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[0-9.]+') || bind=0.0.0.0
   local keep='' k
-  for k in STORAGE PORT_START PORT_END MAX_PORTS AUTO_TOOLS AUTO_NESTED; do
+  for k in STORAGE PORT_START PORT_END MAX_PORTS AUTO_TOOLS AUTO_NESTED DEDICATED_ONLY; do
     if [[ -n $(cfg_get "$k") ]]; then keep+="$k=$(cfg_get "$k")"$'\n'; fi
   done
   install -d -m 700 /etc/alooz
@@ -118,7 +118,8 @@ incus_packages() {
   [[ $(dpkg --print-architecture) == arm64 ]] && extra="qemu-system-arm qemu-efi-aarch64"
   [[ -e /dev/kvm ]] || extra=""
   # shellcheck disable=SC2086
-  apt-get install -y -qq -o DPkg::Lock::Timeout=600 incus lvm2 iptables $extra
+  apt-get install -y -qq -o DPkg::Lock::Timeout=600 incus lxcfs lvm2 iptables $extra
+  systemctl enable --now lxcfs
 }
 
 isolate_cpu() {
