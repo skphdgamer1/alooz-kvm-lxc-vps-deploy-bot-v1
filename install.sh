@@ -38,11 +38,6 @@ step() { # step "title" command... : spinner, one automatic retry, log on failur
 try_step() { set +e; SOFT=1 step "$@"; RC=$?; set -e; }
 
 has_systemd() { [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null; }
-in_container() {
-  if command -v systemd-detect-virt >/dev/null; then systemd-detect-virt -cq && return 0; fi
-  [[ -f /.dockerenv || -f /run/.containerenv ]] || grep -qaE 'container=|docker|lxc|kubepods' /proc/1/environ /proc/1/cgroup 2>/dev/null
-}
-core_count() { lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l; }
 cfg_get() { grep -m1 "^$1=" "$CONF" 2>/dev/null | cut -d= -f2- || true; }
 cfg_set() { local t; t=$(grep -v "^$1=" "$CONF" || true); ( umask 077; printf '%s\n%s=%s\n' "$t" "$1" "$2" >"$CONF" ); }
 has_vps() { [[ -f $DATA/db.json ]] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["vps"] else 1)' "$DATA/db.json"; }
@@ -118,37 +113,17 @@ incus_packages() {
   [[ $(dpkg --print-architecture) == arm64 ]] && extra="qemu-system-arm qemu-efi-aarch64"
   [[ -e /dev/kvm ]] || extra=""
   # shellcheck disable=SC2086
-  apt-get install -y -qq -o DPkg::Lock::Timeout=600 incus lxcfs lvm2 iptables $extra
+  apt-get install -y -qq -o DPkg::Lock::Timeout=600 incus lxcfs lvm2 thin-provisioning-tools iptables $extra
   systemctl enable --now lxcfs
 }
 
-isolate_cpu() {
-  # Keep host processes on their own core(s) so VPS cores are never shared.
-  local host
-  host=$(python3 - <<'PY'
-import glob
-cores = {}
-for d in glob.glob('/sys/devices/system/cpu/cpu[0-9]*'):
-    n = int(d.rsplit('cpu', 1)[1])
-    try:
-        key = tuple(int(open(f'{d}/topology/{f}').read()) for f in ('physical_package_id', 'core_id'))
-    except OSError:
-        continue
-    cores.setdefault(key, []).append(n)
-groups = sorted(sorted(c) for c in cores.values())
-print(" ".join(map(str, sorted(x for g in groups[:1 if len(groups) <= 8 else 2] for x in g))))
-PY
-)
-  # Incus gets its own slice, otherwise VMs would be trapped on the host cores.
-  install -d /etc/systemd/system/incus.service.d
-  printf '[Service]\nSlice=alooz.slice\n' >/etc/systemd/system/incus.service.d/alooz.conf
-  systemctl daemon-reload
-  systemctl enable --now incus.socket
-  systemctl restart incus.service
+release_cpu() { # undo the host CPU isolation made by older versions
   local unit
   for unit in system.slice user.slice init.scope; do
-    systemctl set-property "$unit" "AllowedCPUs=$host"
+    systemctl set-property "$unit" AllowedCPUs=
   done
+  rm -f /etc/systemd/system/incus.service.d/alooz.conf
+  systemctl daemon-reload
 }
 
 lvm_works() {
@@ -161,6 +136,26 @@ lvm_fix_udev() { # some VPS kernels have no working udev: let LVM create device 
   [[ -f /etc/lvm/lvmlocal.conf && ! -f /etc/lvm/lvmlocal.conf.bak ]] && cp /etc/lvm/lvmlocal.conf /etc/lvm/lvmlocal.conf.bak
   printf 'activation {\n  udev_sync = 0\n  udev_rules = 0\n  verify_udev_operations = 1\n}\n' >/etc/lvm/lvmlocal.conf
   lvm_works
+}
+
+thin_works() {
+  lvcreate -y -L 64M --thinpool alooz-test "$VG" >/dev/null 2>&1 || return 1
+  lvremove -y "$VG/alooz-test" >/dev/null
+}
+
+# An old dedicated (thick) pool can only be replaced while it holds no VPS.
+drop_thick_pool() {
+  [[ $(incus storage get alooz lvm.use_thinpool 2>/dev/null) == false ]] || return 0
+  local vols n
+  vols=$(incus storage volume list alooz -f csv -c t)
+  if has_vps || grep -qE '^(container|virtual-machine)' <<<"$vols"; then
+    echo "VPS exist: disk stays dedicated."; return 0
+  fi
+  incus delete alooz-probe --force 2>/dev/null || true
+  for n in $(incus image list -f csv -c f); do incus image delete "$n"; done
+  incus profile device remove alooz root
+  incus storage delete alooz
+  drop_lvm
 }
 
 lvm_storage() {
@@ -176,6 +171,10 @@ lvm_storage() {
     vgcreate "$VG" "$loop"
   fi
   lvm_fix_udev || { echo "LVM cannot create volumes on this server."; return 1; }
+  # only a new, empty pool needs the thin test
+  if ! incus storage show alooz >/dev/null 2>&1; then
+    thin_works || { echo "This server cannot create an LVM thin pool."; return 1; }
+  fi
   cat >/etc/systemd/system/alooz-pool.service <<EOF
 [Unit]
 Description=ALOOZ dedicated disk pool
@@ -204,6 +203,7 @@ drop_lvm() {
 
 storage() {
   install -d -m 711 "$DATA"
+  drop_thick_pool
   # Keep what an existing install already uses.
   if incus storage show alooz >/dev/null 2>&1; then
     if vgs "$VG" >/dev/null 2>&1; then lvm_storage; fi
@@ -220,7 +220,7 @@ incus_setup() {
   incus admin waitready --timeout=120
   if ! incus storage show alooz >/dev/null 2>&1; then
     if [[ $(cfg_get STORAGE) == dir ]]; then incus storage create alooz dir
-    else incus storage create alooz lvm source="$VG" lvm.use_thinpool=false; fi
+    else incus storage create alooz lvm source="$VG"; fi
   fi
   incus network show aloozbr0 >/dev/null 2>&1 || \
     incus network create aloozbr0 ipv4.address=10.77.0.1/16 ipv4.nat=true ipv6.address=none
@@ -244,8 +244,7 @@ incus_setup() {
 probe() { # Can this server really run a limited LXC container with network?
   incus delete alooz-probe --force >/dev/null 2>&1 || true
   incus init images:debian/12 alooz-probe --profile alooz -c security.nesting=true \
-    -c security.idmap.isolated=true -c limits.memory=256MiB -c limits.memory.swap=false
-  incus config set alooz-probe raw.lxc "lxc.cgroup2.memory.min=134217728"
+    -c security.idmap.isolated=true -c limits.memory=256MiB
   incus start alooz-probe
   local i rc=1
   for i in $(seq 1 30); do
@@ -288,8 +287,8 @@ setup_backend() {
     tail -n 25 "$LOG"
     die "LXC/KVM could not be set up on this server. A container VPS usually cannot: use a KVM VPS or dedicated server."
   fi
+  if [[ -f /etc/systemd/system/incus.service.d/alooz.conf ]]; then step "Releasing dedicated CPU cores" release_cpu; fi
   step "Enabling Docker and nested support" host_modules
-  if (( $(core_count) >= 2 )) && ! in_container; then step "Dedicating host CPU core" isolate_cpu; fi
 }
 
 fetch_code() {

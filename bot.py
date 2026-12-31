@@ -40,8 +40,6 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$")
 PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]{0,80}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,30}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,200}$")
-RAM_RESERVE_MB = 1536
-VM_OVERHEAD_MB = 256
 
 # ---------------------------------------------------------------- database
 def load_db():
@@ -159,46 +157,12 @@ def log(ctx, action):
     DB["audit"] = (DB["audit"] + [f"{dt.datetime.utcnow():%m-%d %H:%M} {ctx.author.id} {action}"])[-200:]
     save()
 
-# ---------------------------------------------------------------- dedicated resources
-def physical_cores():
-    """Return one cpu-set per physical core, e.g. [[0,4],[1,5]]."""
-    cores = {}
-    for cpu in sorted(os.sched_getaffinity(0) | set(range(os.cpu_count()))):
-        base = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-        try:
-            key = ((base / "physical_package_id").read_text().strip(),
-                   (base / "core_id").read_text().strip())
-        except OSError:
-            key = ("0", str(cpu))
-        cores.setdefault(key, []).append(cpu)
-    return sorted(cores.values())
-
-# A one-core server cannot dedicate cores, so they are shared there.
-SHARED = len(physical_cores()) < 2
-
-def host_core_count(total):
-    return 1 if total <= 8 else 2
-
-def free_cores(skip=None):
-    cores = physical_cores()
-    if SHARED:
-        return cores
-    used = {c for n, v in DB["vps"].items() if n != skip for c in v["cpus"]}
-    return [c for c in cores[host_core_count(len(cores)):] if not used & set(c)]
-
-def pick_cpus(count, skip=None):
-    if SHARED:
-        if not 1 <= count <= os.cpu_count():
-            raise Fail(f"Cores must be 1-{os.cpu_count()}.")
-        return list(range(count))
-    free = free_cores(skip)
-    if count < 1 or count > len(free):
-        raise Fail(f"Only {len(free)} free dedicated core(s) left.")
-    return sorted(c for core in free[:count] for c in core)
-
-def cpu_spec(cpus):
-    # "3-3" form keeps a single number from being read as a core COUNT
-    return ",".join(f"{c}-{c}" for c in cpus)
+# ---------------------------------------------------------------- resources (shared between VPS)
+def pick_cpus(count):
+    """Only the number of vCPUs matters; no host core is reserved for a VPS."""
+    if not 1 <= count <= os.cpu_count():
+        raise Fail(f"Cores must be 1-{os.cpu_count()}.")
+    return list(range(count))
 
 def total_ram_mb():
     for line in Path("/proc/meminfo").read_text().splitlines():
@@ -211,18 +175,30 @@ def total_ram_mb():
             return total
     return 0
 
-def ram_cost(v):
-    return v["ram"] * 1024 + (VM_OVERHEAD_MB if v["type"] == "kvm" else 0)
+async def thin_pool():
+    """(size_gb, used_percent) of the LVM thin pool, or None when there is none."""
+    if STORAGE == "dir":
+        return None
+    out = await run("lvs", "--noheadings", "--nosuffix", "--units", "g", "--separator", ",",
+                    "-o", "lv_size,data_percent", "-S", "segtype=thin-pool", VG, check=False)
+    try:
+        size, used = out.splitlines()[-1].split(",")
+        return float(size), float(used)
+    except (IndexError, ValueError):
+        return None
 
-def free_ram_mb(skip=None):
-    used = sum(ram_cost(v) for n, v in DB["vps"].items() if n != skip)
-    total = total_ram_mb()
-    return total - min(RAM_RESERVE_MB, max(512, total // 5)) - used
+async def disk_shared():
+    """True when a VPS only takes the disk space it really uses."""
+    if STORAGE == "dir":
+        return True
+    return await incus("storage", "get", "alooz", "lvm.use_thinpool", check=False) != "false"
 
 async def free_disk_gb():
     if STORAGE == "dir":
-        promised = sum(v["disk"] for v in DB["vps"].values())
-        return max(shutil.disk_usage(DATA.parent).free / 1024 ** 3 - promised, 0)
+        return shutil.disk_usage(DATA.parent).free / 1024 ** 3
+    pool = await thin_pool()
+    if pool:
+        return pool[0] * (100 - pool[1]) / 100
     out = await run("vgs", "--noheadings", "--nosuffix", "--units", "g", "-o", "vg_free", VG)
     return float(out.split()[-1])
 
@@ -250,14 +226,22 @@ def next_port():
     raise Fail("No free port left.")
 
 async def apply_limits(name, v):
-    cpu = len(v["cpus"]) if SHARED else cpu_spec(v["cpus"])
-    await incus("config", "set", name, f"limits.cpu={cpu}")
+    """Per-VPS maximums only. Also removes pinning and reservations set by older versions."""
+    await incus("config", "set", name, f"limits.cpu={len(v['cpus'])}")
     await incus("config", "set", name, f"limits.memory={v['ram']}GiB")
     if v["type"] == "lxc":
-        await incus("config", "set", name, "limits.memory.swap=false")
-        # memory.min: the kernel may never reclaim this RAM from the container
-        await incus("config", "set", name, "raw.lxc",
-                    f"lxc.cgroup2.memory.min={v['ram'] * 1024 ** 3}")
+        await incus("config", "unset", name, "limits.memory.swap", check=False)
+        await incus("config", "unset", name, "raw.lxc", check=False)
+    else:
+        await incus("config", "unset", name, "raw.qemu", check=False)
+
+async def release_dedicated(name, v):
+    """Convert a VPS made by an older version. A running VM is converted once it is stopped."""
+    if v.get("shared") or (v["type"] == "kvm" and await state(name) == "RUNNING"):
+        return
+    await apply_limits(name, v)
+    v["shared"] = True
+    save()
 
 async def docker_ready(name):
     """Settings an LXC VPS needs to run Docker (Pterodactyl) and its own containers."""
@@ -284,24 +268,15 @@ async def add_proxy(name, v, public, private):
                 f"listen=tcp:{BIND_IP}:{public}", f"connect=tcp:{v['ip']}:{private}")
 
 async def power_on(name):
+    v = DB["vps"].get(name)
+    if v and await state(name) != "RUNNING":
+        await release_dedicated(name, v)
     await incus("start", name, timeout=600)
     for _ in range(120):
         if await incus("exec", name, "--", "true", timeout=30, check=False) == "":
             return
         await asyncio.sleep(3)
     raise Fail("VPS started but did not become ready.")
-
-async def lock_vm_ram(name):
-    """Try to pin all VM RAM into physical memory. Returns True on success."""
-    try:
-        await incus("config", "set", name, "raw.qemu=-overcommit mem-lock=on")
-        await power_on(name)
-        return True
-    except Fail:
-        await incus("stop", name, "--force", check=False)
-        await incus("config", "unset", name, "raw.qemu")
-        await power_on(name)
-        return False
 
 SSH_SETUP = r'''
 set -e
@@ -337,11 +312,7 @@ async def build(name, v, password):
             if v.get("nested"):
                 await set_nested(name, True)
         await incus("config", "set", name, "boot.autostart=true")
-        locked = False
-        if v["type"] == "kvm":
-            locked = await lock_vm_ram(name)
-        else:
-            await power_on(name)
+        await power_on(name)
         out = await guest(name, SSH_SETUP + "echo ALOOZ_OK", password, timeout=900)
         if "ALOOZ_OK" not in out:
             raise Fail("SSH setup failed:\n" + out[-900:])
@@ -350,13 +321,13 @@ async def build(name, v, password):
             await add_proxy(name, v, public, private)
         for port in v.get("udp", []):
             await add_udp(name, v, port)
-        return locked
+        v["shared"] = True
     except BaseException:
         await incus("delete", name, "--force", check=False)
         raise
 
 def disk_word():
-    return "limit (not enforced)" if STORAGE == "dir" else "dedicated"
+    return "limit (not enforced)" if STORAGE == "dir" else "limit"
 
 def login_text(name, v, password):
     return (f"**VPS:** `{name}` ({v['type'].upper()}, {v['os']})\n"
@@ -364,9 +335,7 @@ def login_text(name, v, password):
             f"**SSH:** `ssh root@{PUBLIC_IP} -p {v['ssh_port']}`\n**Password:** ||{password}||")
 
 def cores_of(v):
-    if SHARED:
-        return len(v["cpus"])
-    return sum(1 for core in physical_cores() if set(core) & set(v["cpus"]))
+    return len(v["cpus"])
 
 async def dm(user_id, text):
     try:
@@ -380,6 +349,11 @@ async def dm(user_id, text):
 class Alooz(commands.Bot):
     async def setup_hook(self):
         await self.tree.sync()
+        for name, v in list(DB["vps"].items()):
+            try:
+                await release_dedicated(name, v)
+            except (Fail, OSError) as e:
+                print(f"release {name}: {e}", flush=True)
         expiry_watch.start()
         if AUTO_TOOLS:
             task = asyncio.create_task(backfill_tools())
@@ -418,8 +392,16 @@ async def on_command_error(ctx, error):
         print(f"ERROR in {ctx.command}: {error!r}", flush=True)
     await reply(ctx, str(error)[:1500], "❌ Error", 0xD63031, private=True)
 
+DISK_WARNED = False
+
 @tasks.loop(minutes=10)
 async def expiry_watch():
+    global DISK_WARNED
+    pool = await thin_pool()
+    full = bool(pool) and pool[1] >= 85
+    if full and not DISK_WARNED:  # a full thin pool can corrupt every VPS
+        full = await dm(OWNER_ID, f"Disk pool is {pool[1]:.0f}% full. Free space now, or VPS data can be damaged.")
+    DISK_WARNED = full
     today = dt.date.today().isoformat()
     for name, v in list(DB["vps"].items()):
         if v.get("expires") and v["expires"] < today and not v.get("suspended"):
@@ -456,8 +438,8 @@ async def myvps(ctx):
 @cmd("info", "Plan, status and expiry of a VPS")
 async def info(ctx, name: str):
     name, v = vps_of(ctx, name, allow_suspended=True)
-    await reply(ctx, f"Type: {v['type']}\nOS: {v['os']}\nRAM: {v['ram']}GB dedicated\n"
-                f"Cores: {cores_of(v)} {'shared' if SHARED else 'dedicated'} (threads {v['cpus']})\n"
+    await reply(ctx, f"Type: {v['type']}\nOS: {v['os']}\nRAM: {v['ram']}GB limit\n"
+                f"Cores: {cores_of(v)} shared\n"
                 f"Disk: {v['disk']}GB {disk_word()}\n"
                 f"State: {await state(name)}\nSuspended: {v.get('suspended', False)}\n"
                 f"Expires: {v.get('expires') or 'never'}\nOwner: <@{v['owner']}>", name, private=True)
@@ -492,8 +474,12 @@ async def forcestop(ctx, name: str):
 
 @cmd("restart", "Restart a VPS")
 async def restart(ctx, name: str):
-    name, _ = vps_of(ctx, name)
-    await incus("restart", name, "--force", timeout=600)
+    name, v = vps_of(ctx, name)
+    if v.get("shared"):
+        await incus("restart", name, "--force", timeout=600)
+    else:
+        await incus("stop", name, "--force", check=False)
+        await power_on(name)
     await reply(ctx, f"`{name}` restarted.")
 
 @cmd("ssh", "Show SSH address")
@@ -628,8 +614,8 @@ async def snapshot(ctx, name: str, label: str):
     async with LOCK:
         if len(v["snaps"]) >= 3:
             raise Fail("Limit of 3 snapshots reached.")
-        if await free_disk_gb() < v["disk"] + 2:
-            raise Fail("Not enough free dedicated disk for a snapshot.")
+        if await free_disk_gb() < (5 if await disk_shared() else v["disk"] + 2):
+            raise Fail("Not enough free disk for a snapshot.")
         await incus("snapshot", "create", name, label, timeout=900)
         v["snaps"].append(label)
         save()
@@ -1109,7 +1095,7 @@ async def devtools(ctx, name: str):
     await reply(ctx, await ensure_tools(name) or "Installation failed.", name)
 
 # ---------------------------------------------------------------- admin
-@cmd("create", "Admin: deploy a dedicated VPS")
+@cmd("create", "Admin: deploy a VPS")
 @admin()
 async def create(ctx, member: discord.User, name: str, vps_type: str, ram_gb: int,
                  cores: int, disk_gb: int, os_name: str = "ubuntu24", days: int = 0):
@@ -1127,20 +1113,18 @@ async def create(ctx, member: discord.User, name: str, vps_type: str, ram_gb: in
              "cpus": pick_cpus(cores), "ip": next_ip(), "ssh_port": next_port(), "ports": {},
              "snaps": [], "suspended": False,
              "expires": (dt.date.today() + dt.timedelta(days=days)).isoformat() if days else ""}
-        if ram_cost(v) > free_ram_mb():
-            raise Fail(f"Not enough dedicated RAM. Free: {max(free_ram_mb(), 0) / 1024:.1f}GB")
-        need = disk_gb + (12 if vps_type == "kvm" else 11)  # + image cache
+        # shared disk only needs room for the image; a dedicated one needs the full size too
+        need = (0 if await disk_shared() else disk_gb) + (12 if vps_type == "kvm" else 11)
         if await free_disk_gb() < need:
-            raise Fail(f"Not enough dedicated disk. Free: {await free_disk_gb():.0f}GB, need {need}GB")
+            raise Fail(f"Not enough disk. Free: {await free_disk_gb():.0f}GB, need {need}GB")
         await reply(ctx, f"Deploying `{name}`... this can take a few minutes.")
         password = secrets.token_urlsafe(14)
-        locked = await build(name, v, password)
+        await build(name, v, password)
         DB["vps"][name] = v
         log(ctx, f"create {name}")
     sent = await dm(member.id, login_text(name, v, password))
     start_tools(name, member.id)
-    note = "" if vps_type == "lxc" else f"\nRAM locked in memory: {'yes' if locked else 'no (reserved by the bot only)'}"
-    msg = f"`{name}` deployed for {member.mention}.{note}"
+    msg = f"`{name}` deployed for {member.mention}."
     if not sent:
         msg += "\nMember DMs are closed: they should open DMs and run resetpass."
     await reply(ctx, msg)
@@ -1165,11 +1149,9 @@ async def resize(ctx, name: str, ram_gb: int, cores: int, disk_gb: int):
     async with LOCK:
         if ram_gb < 1 or disk_gb < v["disk"]:
             raise Fail("RAM 1GB+, and disk cannot shrink.")
-        new = dict(v, ram=ram_gb, disk=disk_gb, cpus=pick_cpus(cores, skip=name))
-        if ram_cost(new) > free_ram_mb(skip=name):
-            raise Fail("Not enough dedicated RAM.")
-        if disk_gb - v["disk"] > await free_disk_gb():
-            raise Fail("Not enough dedicated disk.")
+        new = dict(v, ram=ram_gb, disk=disk_gb, cpus=pick_cpus(cores))
+        if not await disk_shared() and disk_gb - v["disk"] > await free_disk_gb():
+            raise Fail("Not enough disk.")
         was_on = await state(name) == "RUNNING"
         if was_on:
             await incus("stop", name, "--force")
@@ -1178,6 +1160,7 @@ async def resize(ctx, name: str, ram_gb: int, cores: int, disk_gb: int):
             v["disk"] = disk_gb
         v.update(new)
         await apply_limits(name, v)
+        v["shared"] = True
         if was_on:
             await power_on(name)
         log(ctx, f"resize {name} {ram_gb}/{cores}/{disk_gb}")
@@ -1236,14 +1219,17 @@ async def listvps(ctx):
 async def uservps(ctx, member: discord.User):
     await reply(ctx, await table([(n, v) for n, v in DB["vps"].items() if v["owner"] == member.id]), private=True)
 
-@cmd("resources", "Admin: free dedicated RAM, cores and disk")
+@cmd("resources", "Admin: RAM, cores and disk usage")
 @admin()
 async def resources(ctx):
-    cores = physical_cores()
-    await reply(ctx, f"CPU {'shared' if SHARED else 'dedicated'}, storage {STORAGE}\n"
-                f"Cores free: {len(free_cores())}/{len(cores) - (0 if SHARED else host_core_count(len(cores)))}\n"
-                f"RAM free: {max(free_ram_mb(), 0) / 1024:.1f}GB of {total_ram_mb() / 1024:.1f}GB\n"
-                f"Disk free in pool: {await free_disk_gb():.0f}GB\n"
+    vps = DB["vps"].values()
+    pool = await thin_pool()
+    await reply(ctx, f"CPU and RAM shared, storage {STORAGE}, disk {'shared' if await disk_shared() else 'dedicated'}\n"
+                + (f"Disk pool used: {pool[1]:.0f}% of {pool[0]:.0f}GB\n" if pool else "") +
+                f"Disk given: {sum(v['disk'] for v in vps)}GB\n"
+                f"vCPU given: {sum(cores_of(v) for v in vps)} (host has {os.cpu_count()})\n"
+                f"RAM given: {sum(v['ram'] for v in vps)}GB (host has {total_ram_mb() / 1024:.1f}GB)\n"
+                f"Disk free: {await free_disk_gb():.0f}GB\n"
                 f"KVM: {'yes' if Path('/dev/kvm').exists() else 'no'}", private=True)
 
 @cmd("hostinfo", "Admin: host load, memory and disk")
