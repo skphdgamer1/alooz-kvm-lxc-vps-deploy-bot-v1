@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 from pathlib import Path
 
 import discord
@@ -21,6 +22,14 @@ PUBLIC_IP = os.environ.get("PUBLIC_IP", "")
 BIND_IP = os.environ.get("BIND_IP", "")
 DATA = Path(os.environ.get("DATA_DIR", "/var/lib/alooz")) / "db.json"
 VG = "aloozvg"
+STORAGE = os.environ.get("STORAGE") or "lvm"     # lvm = enforced disk size, dir = not enforced
+PORT_START = int(os.environ.get("PORT_START") or 20000)
+PORT_END = int(os.environ.get("PORT_END") or 29999)
+MAX_PORTS = int(os.environ.get("MAX_PORTS") or 30)
+AUTO_TOOLS = os.environ.get("AUTO_TOOLS", "1") != "0"    # install Docker/LXC/KVM in every VPS
+AUTO_NESTED = os.environ.get("AUTO_NESTED", "1") != "0"  # give LXC VPS the host's /dev/kvm
+TOOL_LOCKS = {}  # one installer at a time per VPS
+TOOL_TASKS = set()
 BRAND = "ALOOZ HOSTING"
 OS_LIST = {
     "ubuntu24": "images:ubuntu/24.04", "ubuntu22": "images:ubuntu/22.04",
@@ -152,15 +161,24 @@ def physical_cores():
         cores.setdefault(key, []).append(cpu)
     return sorted(cores.values())
 
+# A one-core server cannot dedicate cores, so they are shared there.
+SHARED = len(physical_cores()) < 2
+
 def host_core_count(total):
     return 1 if total <= 8 else 2
 
 def free_cores(skip=None):
     cores = physical_cores()
+    if SHARED:
+        return cores
     used = {c for n, v in DB["vps"].items() if n != skip for c in v["cpus"]}
     return [c for c in cores[host_core_count(len(cores)):] if not used & set(c)]
 
 def pick_cpus(count, skip=None):
+    if SHARED:
+        if not 1 <= count <= os.cpu_count():
+            raise Fail(f"Cores must be 1-{os.cpu_count()}.")
+        return list(range(count))
     free = free_cores(skip)
     if count < 1 or count > len(free):
         raise Fail(f"Only {len(free)} free dedicated core(s) left.")
@@ -173,7 +191,12 @@ def cpu_spec(cpus):
 def total_ram_mb():
     for line in Path("/proc/meminfo").read_text().splitlines():
         if line.startswith("MemTotal"):
-            return int(line.split()[1]) // 1024
+            total = int(line.split()[1]) // 1024
+            try:  # inside a container, meminfo may show the whole host
+                total = min(total, int(Path("/sys/fs/cgroup/memory.max").read_text()) // 1048576)
+            except (OSError, ValueError):
+                pass
+            return total
     return 0
 
 def ram_cost(v):
@@ -181,9 +204,13 @@ def ram_cost(v):
 
 def free_ram_mb(skip=None):
     used = sum(ram_cost(v) for n, v in DB["vps"].items() if n != skip)
-    return total_ram_mb() - RAM_RESERVE_MB - used
+    total = total_ram_mb()
+    return total - min(RAM_RESERVE_MB, max(512, total // 5)) - used
 
 async def free_disk_gb():
+    if STORAGE == "dir":
+        promised = sum(v["disk"] for v in DB["vps"].values())
+        return max(shutil.disk_usage(DATA.parent).free / 1024 ** 3 - promised, 0)
     out = await run("vgs", "--noheadings", "--nosuffix", "--units", "g", "-o", "vg_free", VG)
     return float(out.split()[-1])
 
@@ -194,21 +221,51 @@ def next_ip():
             return str(host)
     raise Fail("No internal IP left.")
 
+def port_free(port):
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("0.0.0.0", port))
+            return True
+        except OSError:
+            return False
+
 def next_port():
     used = {int(p) for v in DB["vps"].values() for p in [v["ssh_port"], *v["ports"]]}
-    for port in range(20000, 30000):
-        if port not in used:
+    for port in range(PORT_START, PORT_END + 1):
+        if port not in used and port_free(port):
             return port
     raise Fail("No free port left.")
 
 async def apply_limits(name, v):
-    await incus("config", "set", name, f"limits.cpu={cpu_spec(v['cpus'])}")
+    cpu = len(v["cpus"]) if SHARED else cpu_spec(v["cpus"])
+    await incus("config", "set", name, f"limits.cpu={cpu}")
     await incus("config", "set", name, f"limits.memory={v['ram']}GiB")
     if v["type"] == "lxc":
         await incus("config", "set", name, "limits.memory.swap=false")
         # memory.min: the kernel may never reclaim this RAM from the container
         await incus("config", "set", name, "raw.lxc",
                     f"lxc.cgroup2.memory.min={v['ram'] * 1024 ** 3}")
+
+async def docker_ready(name):
+    """Settings an LXC VPS needs to run Docker (Pterodactyl) and its own containers."""
+    for key, value in (("security.nesting", "true"), ("security.syscalls.intercept.mknod", "true"),
+                       ("security.syscalls.intercept.setxattr", "true"), ("security.idmap.size", "655360")):
+        await incus("config", "set", name, f"{key}={value}")
+
+NESTED_DEVICES = {"kvm": "/dev/kvm", "vhost-net": "/dev/vhost-net", "vsock": "/dev/vsock"}
+
+async def set_nested(name, on):
+    """Pass the host virtualisation devices into an LXC VPS, or take them away."""
+    for device, path in NESTED_DEVICES.items():
+        await incus("config", "device", "remove", name, device, check=False)
+        if on and Path(path).exists():
+            await incus("config", "device", "add", name, device, "unix-char",
+                        f"source={path}", f"path={path}", "mode=0666")
+
+async def add_udp(name, v, port):
+    await incus("config", "device", "add", name, f"u{port}", "proxy", "nat=true",
+                f"listen=udp:{BIND_IP}:{port}", f"connect=udp:{v['ip']}:{port}")
 
 async def add_proxy(name, v, public, private):
     await incus("config", "device", "add", name, f"p{public}", "proxy", "nat=true",
@@ -262,6 +319,11 @@ async def build(name, v, password):
         await incus(*args, timeout=1800)
         await incus("config", "device", "override", name, "eth0", f"ipv4.address={v['ip']}")
         await apply_limits(name, v)
+        if v["type"] == "lxc":
+            v.setdefault("nested", AUTO_NESTED)
+            await docker_ready(name)
+            if v.get("nested"):
+                await set_nested(name, True)
         await incus("config", "set", name, "boot.autostart=true")
         locked = False
         if v["type"] == "kvm":
@@ -274,10 +336,15 @@ async def build(name, v, password):
         await add_proxy(name, v, v["ssh_port"], 22)
         for public, private in v["ports"].items():
             await add_proxy(name, v, public, private)
+        for port in v.get("udp", []):
+            await add_udp(name, v, port)
         return locked
     except BaseException:
         await incus("delete", name, "--force", check=False)
         raise
+
+def disk_word():
+    return "limit (not enforced)" if STORAGE == "dir" else "dedicated"
 
 def login_text(name, v, password):
     return (f"**VPS:** `{name}` ({v['type'].upper()}, {v['os']})\n"
@@ -285,6 +352,8 @@ def login_text(name, v, password):
             f"**SSH:** `ssh root@{PUBLIC_IP} -p {v['ssh_port']}`\n**Password:** ||{password}||")
 
 def cores_of(v):
+    if SHARED:
+        return len(v["cpus"])
     return sum(1 for core in physical_cores() if set(core) & set(v["cpus"]))
 
 async def dm(user_id, text):
@@ -372,7 +441,8 @@ async def myvps(ctx):
 async def info(ctx, name: str):
     name, v = vps_of(ctx, name, allow_suspended=True)
     await reply(ctx, f"Type: {v['type']}\nOS: {v['os']}\nRAM: {v['ram']}GB dedicated\n"
-                f"Cores: {cores_of(v)} dedicated (threads {v['cpus']})\nDisk: {v['disk']}GB dedicated\n"
+                f"Cores: {cores_of(v)} {'shared' if SHARED else 'dedicated'} (threads {v['cpus']})\n"
+                f"Disk: {v['disk']}GB {disk_word()}\n"
                 f"State: {await state(name)}\nSuspended: {v.get('suspended', False)}\n"
                 f"Expires: {v.get('expires') or 'never'}\nOwner: <@{v['owner']}>", name, private=True)
 
@@ -437,6 +507,7 @@ async def reinstall(ctx, name: str, confirm: str, os_name: str = ""):
         await build(name, v, password)
         log(ctx, f"reinstall {name}")
     await dm(v["owner"], login_text(name, v, password))
+    start_tools(name, v["owner"])
     await reply(ctx, f"`{name}` reinstalled. Login sent by DM.")
 
 @cmd("oslist", "Available operating systems")
@@ -573,11 +644,11 @@ async def delsnapshot(ctx, name: str, label: str):
     await reply(ctx, f"Snapshot `{label}` deleted.")
 
 # ---------------------------------------------------------------- port forwarding
-@cmd("addport", "Open a public port to a port in your VPS (max 10)")
+@cmd("addport", "Open a public TCP port to a port in your VPS")
 async def addport(ctx, name: str, private_port: int):
     name, v = vps_of(ctx, name)
-    if not 1 <= private_port <= 65535 or len(v["ports"]) >= 10:
-        raise Fail("Invalid port, or limit of 10 reached.")
+    if not 1 <= private_port <= 65535 or len(v["ports"]) >= MAX_PORTS:
+        raise Fail(f"Invalid port, or limit of {MAX_PORTS} reached.")
     async with LOCK:
         public = next_port()
         await add_proxy(name, v, public, private_port)
@@ -591,6 +662,9 @@ async def delport(ctx, name: str, public_port: int):
     if str(public_port) not in v["ports"]:
         raise Fail("That port is not forwarded.")
     await incus("config", "device", "remove", name, f"p{public_port}")
+    if public_port in v.get("udp", []):
+        await incus("config", "device", "remove", name, f"u{public_port}", check=False)
+        v["udp"].remove(public_port)
     del v["ports"][str(public_port)]
     save()
     await reply(ctx, "Port removed.")
@@ -598,8 +672,374 @@ async def delport(ctx, name: str, public_port: int):
 @cmd("ports", "List forwarded ports")
 async def ports(ctx, name: str):
     name, v = vps_of(ctx, name)
-    rows = [f"SSH {v['ssh_port']} -> 22"] + [f"{a} -> {b}" for a, b in v["ports"].items()]
+    rows = [f"SSH {v['ssh_port']} -> 22"] + [f"{a} -> {b}{' (TCP+UDP)' if int(a) in v.get('udp', []) else ''}" for a, b in v["ports"].items()]
     await reply(ctx, "\n".join(rows), name)
+
+# ---------------------------------------------------------------- game hosting (Docker, Pterodactyl)
+async def open_same(name, v, count, udp=True):
+    """Forward ports with the SAME number outside and inside, which Pterodactyl requires."""
+    if count < 1 or len(v["ports"]) + count > MAX_PORTS:
+        raise Fail(f"Port limit is {MAX_PORTS}. Free: {MAX_PORTS - len(v['ports'])}")
+    opened = []
+    async with LOCK:
+        for _ in range(count):
+            port = next_port()
+            await add_proxy(name, v, port, port)
+            v["ports"][str(port)] = port
+            if udp:
+                await add_udp(name, v, port)
+                v.setdefault("udp", []).append(port)
+            save()
+            opened.append(port)
+    return opened
+
+@cmd("gameports", "Open game ports (TCP+UDP, same number inside and outside)")
+async def gameports(ctx, name: str, count: int = 1):
+    name, v = vps_of(ctx, name)
+    opened = await open_same(name, v, count)
+    await reply(ctx, "Use these as Pterodactyl allocations:\n" +
+                "\n".join(f"`{PUBLIC_IP}:{p}`" for p in opened), name)
+
+DOCKER_SETUP = r"""
+set -e
+command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl; } || dnf install -y -q curl
+command -v docker >/dev/null || curl -fsSL https://get.docker.com | CHANNEL=stable sh >/tmp/docker-install.log 2>&1 \
+  || { tail -n 20 /tmp/docker-install.log; exit 1; }
+systemctl enable --now docker >/dev/null 2>&1
+docker run --rm hello-world >/dev/null
+echo ALOOZ_OK
+"""
+
+async def ensure_docker(name):
+    out = await guest(name, "{ " + DOCKER_SETUP + "; } 2>&1", timeout=1500)
+    if "ALOOZ_OK" not in out:
+        raise Fail("Docker could not run in this VPS:\n" + out[-900:])
+
+@cmd("installdocker", "Install Docker inside your VPS")
+async def installdocker(ctx, name: str):
+    name, _ = await running(ctx, name)
+    await reply(ctx, "Installing Docker, please wait...")
+    await ensure_docker(name)
+    await reply(ctx, f"Docker works in `{name}`.")
+
+PANEL_SETUP = r"""
+set -e
+mkdir -p /srv/pterodactyl && cd /srv/pterodactyl
+[ ! -e docker-compose.yml ] || { echo "Panel is already installed."; exit 1; }
+umask 077
+cat >docker-compose.yml <<EOF
+services:
+  database:
+    image: mariadb:10.11
+    restart: always
+    command: --default-authentication-plugin=mysql_native_password
+    volumes: ["./database:/var/lib/mysql"]
+    environment:
+      MYSQL_DATABASE: panel
+      MYSQL_USER: pterodactyl
+      MYSQL_PASSWORD: "$3"
+      MYSQL_ROOT_PASSWORD: "$4"
+  cache:
+    image: redis:alpine
+    restart: always
+  panel:
+    image: ghcr.io/pterodactyl/panel:latest
+    restart: always
+    ports: ["$1:80"]
+    depends_on: [database, cache]
+    volumes: ["./var:/app/var", "./logs:/app/storage/logs"]
+    environment:
+      APP_URL: "http://$2:$1"
+      APP_ENV: production
+      APP_ENVIRONMENT_ONLY: "false"
+      APP_TIMEZONE: UTC
+      APP_SERVICE_AUTHOR: "admin@alooz.local"
+      CACHE_DRIVER: redis
+      SESSION_DRIVER: redis
+      QUEUE_DRIVER: redis
+      REDIS_HOST: cache
+      DB_HOST: database
+      DB_PORT: "3306"
+      DB_PASSWORD: "$3"
+EOF
+docker compose up -d >/tmp/panel-install.log 2>&1 || { tail -n 20 /tmp/panel-install.log; exit 1; }
+for i in $(seq 1 60); do
+  sleep 5
+  if docker compose exec -T panel php artisan p:user:make --email="admin@alooz.local" --username=admin \
+       --name-first=Panel --name-last=Admin --password="$5" --admin=1 >/tmp/panel-user.log 2>&1; then
+    echo ALOOZ_OK; exit 0
+  fi
+done
+tail -n 20 /tmp/panel-user.log; exit 1
+"""
+
+@cmd("installpanel", "Install the Pterodactyl panel in your VPS")
+async def installpanel(ctx, name: str):
+    name, v = await running(ctx, name)
+    await reply(ctx, "Installing the panel. This takes several minutes...")
+    await ensure_docker(name)
+    if "yes" in await guest(name, "[ -e /srv/pterodactyl/docker-compose.yml ] && echo yes"):
+        raise Fail("Panel is already installed in this VPS.")
+    port = (await open_same(name, v, 1, udp=False))[0]
+    password = secrets.token_urlsafe(14)
+    out = await guest(name, "{ " + PANEL_SETUP + "; } 2>&1", str(port), PUBLIC_IP, secrets.token_hex(16),
+                      secrets.token_hex(16), password, timeout=1800)
+    if "ALOOZ_OK" not in out:
+        raise Fail("Panel install failed:\n" + out[-900:])
+    text = (f"**Pterodactyl panel** for `{name}`\nhttp://{PUBLIC_IP}:{port}\n"
+            f"User: `admin`\nPassword: ||{password}||\nHTTP only, change the password after login.")
+    sent = await dm(v["owner"], text)
+    await reply(ctx, "Panel installed. Login sent by DM." if sent
+                else f"Panel is at http://{PUBLIC_IP}:{port} but your DMs are closed. Create a new login inside "
+                     f"the VPS: `cd /srv/pterodactyl && docker compose exec panel php artisan p:user:make`")
+
+WINGS_SETUP = r"""
+set -e
+case $(uname -m) in x86_64) a=amd64 ;; aarch64) a=arm64 ;; *) echo "Unsupported CPU"; exit 1 ;; esac
+mkdir -p /etc/pterodactyl
+curl -fsSL -o /usr/local/bin/wings "https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_$a"
+chmod +x /usr/local/bin/wings
+cat >/etc/systemd/system/wings.service <<'EOF'
+[Unit]
+Description=Pterodactyl Wings Daemon
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+User=root
+WorkingDirectory=/etc/pterodactyl
+LimitNOFILE=4096
+PIDFile=/var/run/wings/daemon.pid
+ExecStart=/usr/local/bin/wings
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable wings >/dev/null 2>&1
+echo ALOOZ_OK
+"""
+
+@cmd("installwings", "Install Pterodactyl Wings in your VPS")
+async def installwings(ctx, name: str):
+    name, v = await running(ctx, name)
+    await reply(ctx, "Installing Wings, please wait...")
+    await ensure_docker(name)
+    out = await guest(name, "{ " + WINGS_SETUP + "; } 2>&1", timeout=900)
+    if "ALOOZ_OK" not in out:
+        raise Fail("Wings install failed:\n" + out[-900:])
+    daemon, sftp = await open_same(name, v, 2, udp=False)
+    await reply(ctx, f"Wings installed. In the panel create a Node with:\n"
+                f"FQDN `{PUBLIC_IP}`, SSL off\nDaemon port `{daemon}`, SFTP port `{sftp}`\n"
+                f"Then paste the node's config.yml to /etc/pterodactyl/config.yml (over SSH) "
+                f"and run `startwings {name}`.", name)
+
+@cmd("startwings", "Start Wings after adding config.yml")
+async def startwings(ctx, name: str):
+    name, _ = await running(ctx, name)
+    out = await guest(name, "[ -s /etc/pterodactyl/config.yml ] || { echo 'config.yml is missing'; exit 1; }; "
+                            "systemctl restart wings; sleep 5; systemctl status wings --no-pager; "
+                            "journalctl -u wings -n 15 --no-pager")
+    await code(ctx, out, f"Wings: {name}")
+
+@cmd("nested", "Admin: allow KVM/LXC inside a VPS (on/off)")
+@admin()
+async def nested(ctx, name: str, on: bool):
+    name, v = vps_of(ctx, name)
+    flags = "".join(p.read_text() for p in Path("/sys/module").glob("kvm_*/parameters/nested"))
+    host_kvm = Path("/dev/kvm").exists()
+    if v["type"] == "kvm":
+        ok = "Y" in flags or "1" in flags
+        await reply(ctx, "A KVM VPS has nested KVM when the host allows it. Host: " +
+                    ("enabled." if ok else "NOT enabled (reboot the host, or the provider blocks it)."))
+        return
+    async with LOCK:
+        was_on = await state(name) == "RUNNING"
+        if was_on:
+            await incus("stop", name, "--force")
+        await docker_ready(name)
+        await set_nested(name, on)
+        v["nested"] = on
+        log(ctx, f"nested {name} {on}")
+        if was_on:
+            await power_on(name)
+    note = "LXC inside: yes. KVM inside: " + ("yes" if on and host_kvm else "no")
+    await reply(ctx, f"`{name}` updated. {note}")
+
+# ---------------------------------------------------------------- web terminal (sshx) and SSH tunnel (Pinggy)
+TOOLS_SETUP = r"""
+if command -v apt-get >/dev/null; then export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; fi
+if ! command -v incus >/dev/null; then
+  if command -v apt-get >/dev/null; then apt-get install -y -qq incus >/tmp/incus-install.log 2>&1; fi
+fi
+if command -v incus >/dev/null; then
+  incus storage list -f csv 2>/dev/null | grep -q . || incus admin init --minimal
+  # Docker blocks forwarding by default, which would cut the network of inner containers
+  cat >/etc/systemd/system/alooz-forward.service <<'EOF'
+[Unit]
+Description=Allow inner container traffic next to Docker
+After=docker.service incus.service
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'iptables -C DOCKER-USER -i incusbr0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i incusbr0 -j ACCEPT; iptables -C DOCKER-USER -o incusbr0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -o incusbr0 -j ACCEPT'
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload; systemctl enable --now alooz-forward >/dev/null 2>&1
+fi
+if [ -e /dev/kvm ] && command -v apt-get >/dev/null; then
+  q="qemu-system ovmf"; [ "$(uname -m)" = aarch64 ] && q="qemu-system-arm qemu-efi-aarch64"
+  apt-get install -y -qq $q >/tmp/qemu-install.log 2>&1 && systemctl restart incus 2>/dev/null
+fi
+echo "Docker: $(docker info >/dev/null 2>&1 && echo yes || echo no)"
+echo "LXC (incus): $(incus storage list >/dev/null 2>&1 && echo yes || echo no)"
+echo "KVM: $([ -e /dev/kvm ] && command -v qemu-img >/dev/null && echo yes || echo no)"
+"""
+
+TOOLS_CHECK = r"""
+echo "Docker: $(docker info >/dev/null 2>&1 && echo yes || echo no)"
+echo "LXC (incus): $(incus storage list -f csv 2>/dev/null | grep -q . && echo yes || echo no)"
+echo "KVM: $([ -e /dev/kvm ] && command -v qemu-img >/dev/null && echo yes || echo no)"
+"""
+
+async def auto_nested(name):
+    """VPS created before this feature get it once, with a single restart."""
+    v = DB["vps"][name]
+    if not AUTO_NESTED or v["type"] != "lxc" or "nested" in v:
+        return  # "nested" already set: keep the admin's choice
+    await incus("stop", name, "--timeout", "60", check=False)
+    if await state(name) == "RUNNING":
+        await incus("stop", name, "--force")
+    await docker_ready(name)
+    await set_nested(name, True)
+    v["nested"] = True
+    save()
+    await power_on(name)
+
+async def ensure_tools(name):
+    async with TOOL_LOCKS.setdefault(name, asyncio.Lock()):
+        await auto_nested(name)
+        report = await guest(name, TOOLS_CHECK)
+        missing = "Docker: no" in report or "LXC (incus): no" in report
+        if "KVM: no" in report and "yes" in await guest(name, "[ -e /dev/kvm ] && echo yes"):
+            missing = True
+        return await install_tools(name) if missing else report
+
+async def tools_later(name, user_id):
+    """Runs after deploy, so the command does not have to wait for it."""
+    try:
+        report = await ensure_tools(name)
+        await dm(user_id, f"Tools in `{name}` are ready:\n{report}")
+    except Exception as e:  # background task: report instead of losing the error
+        print(f"tools in {name}: {e!r}", flush=True)
+        await dm(user_id, f"Tool install in `{name}` failed. Run `devtools {name}` to try again.")
+
+def start_tools(name, user_id):
+    if AUTO_TOOLS:
+        task = asyncio.create_task(tools_later(name, user_id))
+        TOOL_TASKS.add(task)
+        task.add_done_callback(TOOL_TASKS.discard)
+
+async def install_tools(name):
+    """Install Docker, LXC and (when /dev/kvm exists) KVM. Returns a short report."""
+    try:
+        await ensure_docker(name)
+    except Fail as e:
+        print(f"docker in {name}: {e}", flush=True)
+    out = await guest(name, "{ " + TOOLS_SETUP + "; } 2>&1", timeout=1800)
+    return "\n".join(l for l in out.splitlines() if l.startswith(("Docker:", "LXC", "KVM:")))
+
+SSHX_START = r"""
+command -v curl >/dev/null || apt-get install -y -qq curl || dnf install -y -q curl
+command -v sshx >/dev/null || curl -sSf https://sshx.io/get | sh >/tmp/sshx-install.log 2>&1
+command -v sshx >/dev/null || { tail -n 10 /tmp/sshx-install.log; exit 1; }
+systemctl stop alooz-sshx 2>/dev/null; systemctl reset-failed alooz-sshx 2>/dev/null
+rm -f /run/alooz-sshx.log
+systemd-run --quiet --unit=alooz-sshx -p UMask=0077 -p StandardOutput=file:/run/alooz-sshx.log \
+  -p WorkingDirectory=/root -E HOME=/root -E TERM=xterm-256color \
+  "$(command -v sshx)" --quiet --shell /bin/bash || exit 1
+for i in $(seq 1 30); do
+  grep -oE 'https://sshx\.io/s/[^[:space:]]+' /run/alooz-sshx.log && exit 0
+  sleep 1
+done
+journalctl -u alooz-sshx -n 10 --no-pager; exit 1
+"""
+
+PINGGY_START = r"""
+command -v ssh >/dev/null || apt-get install -y -qq openssh-client || dnf install -y -q openssh-clients
+systemctl stop alooz-pinggy 2>/dev/null; systemctl reset-failed alooz-pinggy 2>/dev/null
+rm -f /run/alooz-pinggy.log
+printf '#!/bin/sh\necho\n' >/usr/local/bin/alooz-askpass; chmod 700 /usr/local/bin/alooz-askpass
+systemd-run --quiet --unit=alooz-pinggy -p UMask=0077 -p StandardOutput=file:/run/alooz-pinggy.log \
+  -p StandardError=file:/run/alooz-pinggy.log -E HOME=/root \
+  -E SSH_ASKPASS=/usr/local/bin/alooz-askpass -E SSH_ASKPASS_REQUIRE=force \
+  "$(command -v ssh)" -T -p 443 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 \
+  -o ExitOnForwardFailure=yes -R0:localhost:22 tcp@free.pinggy.io || exit 1
+for i in $(seq 1 30); do
+  grep -m1 -oE 'tcp://[A-Za-z0-9.-]+:[0-9]+' /run/alooz-pinggy.log && exit 0
+  sleep 1
+done
+cat /run/alooz-pinggy.log; exit 1
+"""
+
+async def stop_sessions(name):
+    if await state(name) == "RUNNING":
+        await guest(name, "systemctl stop alooz-sshx alooz-pinggy 2>/dev/null")
+
+async def open_session(ctx, name, v, unit, script, pattern, make_text):
+    await reply(ctx, "Preparing the terminal. The first time takes several minutes and may restart the VPS once...")
+    report = await ensure_tools(name)
+    out = await guest(name, script, timeout=300)
+    found = re.search(pattern, out)
+    if not found:
+        await guest(name, f"systemctl stop {unit}")
+        raise Fail("Could not start:\n" + out[-900:])
+    sent = await dm(v["owner"], f"{make_text(found)}\n\n{report}")
+    if not sent:  # never post a login link in a public channel
+        await guest(name, f"systemctl stop {unit}")
+        raise Fail("Your DMs are closed. Open them and run the command again.")
+    log(ctx, f"{unit} {name}")
+    await reply(ctx, "Sent by DM.")
+
+@cmd("sshx", "Browser terminal link by DM (use: name start|stop)")
+async def sshx(ctx, name: str, action: str = "start"):
+    name, v = await running(ctx, name)
+    if action.lower() == "stop":
+        await guest(name, "systemctl stop alooz-sshx")
+        await reply(ctx, "sshx session closed.")
+        return
+    if action.lower() != "start":
+        raise Fail("Use start or stop.")
+    await open_session(ctx, name, v, "alooz-sshx", SSHX_START, r"https://sshx\.io/s/\S+",
+                       lambda m: f"**sshx terminal for `{name}`** (root access, do not share)\n||{m.group(0)}||\n"
+                                 f"Close it with `sshx {name} stop`.")
+
+@cmd("pinggy", "Public SSH through Pinggy by DM (use: name start|stop)")
+async def pinggy(ctx, name: str, action: str = "start"):
+    name, v = await running(ctx, name)
+    if action.lower() == "stop":
+        await guest(name, "systemctl stop alooz-pinggy")
+        await reply(ctx, "Pinggy tunnel closed.")
+        return
+    if action.lower() != "start":
+        raise Fail("Use start or stop.")
+
+    def text(m):
+        host, port = m.group(0)[6:].rsplit(":", 1)
+        return (f"**Pinggy SSH for `{name}`**\n`ssh root@{host} -p {port}`\n"
+                f"Password: your VPS root password.\nThe free tunnel ends after 60 minutes; "
+                f"run `pinggy {name}` again for a new address.")
+
+    await open_session(ctx, name, v, "alooz-pinggy", PINGGY_START, r"tcp://[A-Za-z0-9.-]+:\d+", text)
+
+@cmd("devtools", "Install Docker, LXC and KVM inside your VPS")
+async def devtools(ctx, name: str):
+    name, _ = await running(ctx, name)
+    await reply(ctx, "Installing tools, please wait. The VPS may restart once...")
+    await reply(ctx, await ensure_tools(name) or "Installation failed.", name)
 
 # ---------------------------------------------------------------- admin
 @cmd("create", "Admin: deploy a dedicated VPS")
@@ -612,7 +1052,7 @@ async def create(ctx, member: discord.User, name: str, vps_type: str, ram_gb: in
     if not 1 <= ram_gb <= 1024 or not 10 <= disk_gb <= 10000 or not 0 <= days <= 3650:
         raise Fail("RAM 1GB+, disk 10GB+, days 0-3650.")
     if vps_type == "kvm" and not Path("/dev/kvm").exists():
-        raise Fail("This server has no /dev/kvm. Only LXC can be created here.")
+        raise Fail("This server cannot run KVM. Create an lxc type VPS instead.")
     async with LOCK:
         if name in DB["vps"] or await state(name) != "MISSING":
             raise Fail("That name is taken.")
@@ -622,7 +1062,7 @@ async def create(ctx, member: discord.User, name: str, vps_type: str, ram_gb: in
              "expires": (dt.date.today() + dt.timedelta(days=days)).isoformat() if days else ""}
         if ram_cost(v) > free_ram_mb():
             raise Fail(f"Not enough dedicated RAM. Free: {max(free_ram_mb(), 0) / 1024:.1f}GB")
-        need = disk_gb + (12 if vps_type == "kvm" else 11)  # VM config volume + image cache
+        need = disk_gb + (12 if vps_type == "kvm" else 11)  # + image cache
         if await free_disk_gb() < need:
             raise Fail(f"Not enough dedicated disk. Free: {await free_disk_gb():.0f}GB, need {need}GB")
         await reply(ctx, f"Deploying `{name}`... this can take a few minutes.")
@@ -631,6 +1071,7 @@ async def create(ctx, member: discord.User, name: str, vps_type: str, ram_gb: in
         DB["vps"][name] = v
         log(ctx, f"create {name}")
     sent = await dm(member.id, login_text(name, v, password))
+    start_tools(name, member.id)
     note = "" if vps_type == "lxc" else f"\nRAM locked in memory: {'yes' if locked else 'no (reserved by the bot only)'}"
     msg = f"`{name}` deployed for {member.mention}.{note}"
     if not sent:
@@ -699,6 +1140,7 @@ async def unsuspend(ctx, name: str):
 @admin()
 async def transfer(ctx, name: str, member: discord.User):
     name, v = vps_of(ctx, name)
+    await stop_sessions(name)
     v["owner"] = member.id
     log(ctx, f"transfer {name} {member.id}")
     await reply(ctx, f"`{name}` now belongs to {member.mention}. Run resetpass, and reinstall if data must be wiped.")
@@ -731,7 +1173,8 @@ async def uservps(ctx, member: discord.User):
 @admin()
 async def resources(ctx):
     cores = physical_cores()
-    await reply(ctx, f"Cores free: {len(free_cores())}/{len(cores) - host_core_count(len(cores))}\n"
+    await reply(ctx, f"CPU {'shared' if SHARED else 'dedicated'}, storage {STORAGE}\n"
+                f"Cores free: {len(free_cores())}/{len(cores) - (0 if SHARED else host_core_count(len(cores)))}\n"
                 f"RAM free: {max(free_ram_mb(), 0) / 1024:.1f}GB of {total_ram_mb() / 1024:.1f}GB\n"
                 f"Disk free in pool: {await free_disk_gb():.0f}GB\n"
                 f"KVM: {'yes' if Path('/dev/kvm').exists() else 'no'}", private=True)

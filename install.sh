@@ -21,7 +21,7 @@ step() { # step "title" command... : spinner, one automatic retry, log on failur
   local title=$1; shift
   local try pid i f='|/-\'
   for try in 1 2; do
-    ( "$@" ) >>"$LOG" 2>&1 &
+    ( set -e; "$@" ) >>"$LOG" 2>&1 &
     pid=$!; i=0
     while kill -0 "$pid" 2>/dev/null; do
       printf '\r%b[%s]%b %s ' "$C" "${f:i++%4:1}" "$N" "$title"; sleep 0.15
@@ -30,8 +30,22 @@ step() { # step "title" command... : spinner, one automatic retry, log on failur
     printf '\r'; warn "$title failed (attempt $try)"; sleep 3
     dpkg --configure -a >>"$LOG" 2>&1 || true
   done
+  [[ ${SOFT:-0} == 1 ]] && return 1
   tail -n 25 "$LOG"; die "$title failed. Full log: $LOG"
 }
+
+# Like step, but a failure is reported in RC instead of ending the installer.
+try_step() { set +e; SOFT=1 step "$@"; RC=$?; set -e; }
+
+has_systemd() { [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null; }
+in_container() {
+  if command -v systemd-detect-virt >/dev/null; then systemd-detect-virt -cq && return 0; fi
+  [[ -f /.dockerenv || -f /run/.containerenv ]] || grep -qaE 'container=|docker|lxc|kubepods' /proc/1/environ /proc/1/cgroup 2>/dev/null
+}
+core_count() { lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l; }
+cfg_get() { grep -m1 "^$1=" "$CONF" 2>/dev/null | cut -d= -f2- || true; }
+cfg_set() { local t; t=$(grep -v "^$1=" "$CONF" || true); ( umask 077; printf '%s\n%s=%s\n' "$t" "$1" "$2" >"$CONF" ); }
+has_vps() { [[ -f $DATA/db.json ]] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["vps"] else 1)' "$DATA/db.json"; }
 
 banner() {
   clear 2>/dev/null || true
@@ -57,18 +71,7 @@ banner() {
 preflight() {
   [[ $EUID -eq 0 ]] || die "Run as root (sudo -i)."
   . /etc/os-release
-  case "$ID:$VERSION_ID" in
-    ubuntu:24.*|ubuntu:25.*|ubuntu:26.*|debian:13*) ;;
-    *) die "Supported: Ubuntu 24.04+ or Debian 13. Found: $PRETTY_NAME" ;;
-  esac
-  [[ -d /run/systemd/system ]] || die "systemd is required."
-  [[ -f /sys/fs/cgroup/cgroup.controllers ]] || die "cgroup v2 is required."
-  if command -v systemd-detect-virt >/dev/null && systemd-detect-virt -cq; then
-    die "This server is itself a container. LXC/KVM with dedicated resources cannot run here."
-  fi
-  local cores
-  cores=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
-  (( cores >= 2 )) || die "At least 2 physical CPU cores are required (1 for host, 1+ for VPS)."
+  command -v apt-get >/dev/null || die "Ubuntu or Debian is required. Found: $PRETTY_NAME"
   [[ -e /dev/kvm ]] || warn "No /dev/kvm: KVM VPS will not work here, only LXC."
 }
 
@@ -91,20 +94,31 @@ configure() {
     warn "Not a valid IPv4."
   done
   local bind
-  bind=$(ip -4 route get 1.1.1.1 | grep -oP 'src \K[0-9.]+')
+  bind=$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[0-9.]+') || bind=0.0.0.0
+  local keep='' k
+  for k in STORAGE PORT_START PORT_END MAX_PORTS AUTO_TOOLS AUTO_NESTED; do
+    if [[ -n $(cfg_get "$k") ]]; then keep+="$k=$(cfg_get "$k")"$'\n'; fi
+  done
   install -d -m 700 /etc/alooz
   ( umask 077; printf 'DISCORD_TOKEN=%s\nOWNER_ID=%s\nPREFIX=%s\nPUBLIC_IP=%s\nBIND_IP=%s\nDATA_DIR=%s\n' \
-      "$token" "$owner" "$prefix" "$ip" "$bind" "$DATA" >"$CONF" )
+      "$token" "$owner" "$prefix" "$ip" "$bind" "$DATA" >"$CONF"; printf '%s' "$keep" >>"$CONF" )
   ok "Settings saved."
 }
 
 packages() {
   export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq -o DPkg::Lock::Timeout=600 python3 python3-venv curl ca-certificates \
+    iproute2 procps tar xz-utils util-linux passwd
+}
+
+incus_packages() {
+  export DEBIAN_FRONTEND=noninteractive
   local extra="qemu-system ovmf"
   [[ $(dpkg --print-architecture) == arm64 ]] && extra="qemu-system-arm qemu-efi-aarch64"
-  apt-get update -qq
+  [[ -e /dev/kvm ]] || extra=""
   # shellcheck disable=SC2086
-  apt-get install -y -qq -o DPkg::Lock::Timeout=600 incus lvm2 python3 python3-venv curl iproute2 iptables $extra
+  apt-get install -y -qq -o DPkg::Lock::Timeout=600 incus lvm2 iptables $extra
 }
 
 isolate_cpu() {
@@ -136,15 +150,13 @@ PY
   done
 }
 
-storage() {
-  install -d -m 700 "$DATA"
+lvm_storage() {
   if ! vgs "$VG" >/dev/null 2>&1; then
-    local free size
+    local free size loop
     free=$(df -BG --output=avail "$DATA" | tail -1 | tr -dc 0-9)
     size=$(( free - 15 ))
-    (( size >= 30 )) || { echo "Need at least 45GB free disk, found ${free}GB"; return 1; }
+    (( size >= 30 )) || { echo "LVM pool needs 45GB free, found ${free}GB"; return 1; }
     [[ -e $IMG ]] || fallocate -l "${size}G" "$IMG"   # fully allocated, not sparse
-    local loop
     loop=$(losetup -j "$IMG" | cut -d: -f1 | head -1)
     [[ -n $loop ]] || loop=$(losetup -f --show "$IMG")
     pvcreate -y "$loop"
@@ -167,9 +179,35 @@ EOF
   systemctl enable --now alooz-pool.service
 }
 
+drop_lvm() {
+  local loop
+  systemctl disable alooz-pool 2>/dev/null || true
+  rm -f /etc/systemd/system/alooz-pool.service
+  vgremove -fy "$VG" 2>/dev/null || true
+  for loop in $(losetup -j "$IMG" 2>/dev/null | cut -d: -f1); do pvremove -ffy "$loop" || true; losetup -d "$loop" || true; done
+  rm -f "$IMG"
+}
+
+storage() {
+  install -d -m 711 "$DATA"
+  # Keep what an existing install already uses.
+  if incus storage show alooz >/dev/null 2>&1; then
+    if vgs "$VG" >/dev/null 2>&1; then lvm_storage; fi
+    return 0
+  fi
+  local rc
+  set +e; ( set -e; lvm_storage ); rc=$?; set -e
+  if (( rc == 0 )); then cfg_set STORAGE lvm
+  elif has_vps; then echo "Disk pool error. VPS exist, so the pool was left untouched."; return 1
+  else echo "Using directory storage (disk sizes are not enforced)."; drop_lvm; cfg_set STORAGE dir; fi
+}
+
 incus_setup() {
   incus admin waitready --timeout=120
-  incus storage show alooz >/dev/null 2>&1 || incus storage create alooz lvm source="$VG" lvm.use_thinpool=false
+  if ! incus storage show alooz >/dev/null 2>&1; then
+    if [[ $(cfg_get STORAGE) == dir ]]; then incus storage create alooz dir
+    else incus storage create alooz lvm source="$VG" lvm.use_thinpool=false; fi
+  fi
   incus network show aloozbr0 >/dev/null 2>&1 || \
     incus network create aloozbr0 ipv4.address=10.77.0.1/16 ipv4.nat=true ipv6.address=none
   incus profile show alooz >/dev/null 2>&1 || incus profile create alooz
@@ -185,13 +223,69 @@ incus_setup() {
     ufw route allow in on aloozbr0
     ufw route allow out on aloozbr0
     ufw allow 20000:29999/tcp
+    ufw allow 20000:29999/udp
   fi
+}
+
+probe() { # Can this server really run a limited LXC container with network?
+  incus delete alooz-probe --force >/dev/null 2>&1 || true
+  incus init images:debian/12 alooz-probe --profile alooz -c security.nesting=true \
+    -c security.idmap.isolated=true -c limits.memory=256MiB -c limits.memory.swap=false
+  incus config set alooz-probe raw.lxc "lxc.cgroup2.memory.min=134217728"
+  incus start alooz-probe
+  local i rc=1
+  for i in $(seq 1 30); do
+    if incus exec alooz-probe -- getent hosts deb.debian.org >/dev/null 2>&1; then rc=0; break; fi
+    sleep 2
+  done
+  incus delete alooz-probe --force
+  return $rc
+}
+
+drop_incus() { # remove a half-made setup so it does not hold disk space
+  if command -v incus >/dev/null; then
+    incus delete alooz-probe --force 2>/dev/null || true
+    incus profile delete alooz 2>/dev/null || true
+    incus network delete aloozbr0 2>/dev/null || true
+    incus storage delete alooz 2>/dev/null || true
+  fi
+  drop_lvm
+}
+
+host_modules() { # Docker and nested virtualisation inside VPS
+  local m
+  for m in overlay br_netfilter nf_nat ip_tables ip6_tables vhost_net vhost_vsock; do modprobe "$m" 2>/dev/null || true; done
+  printf '%s\n' overlay br_netfilter nf_nat ip_tables ip6_tables vhost_net vhost_vsock >/etc/modules-load.d/alooz.conf
+  # takes effect after the next reboot if KVM is already in use
+  printf 'options kvm_intel nested=1\noptions kvm_amd nested=1\n' >/etc/modprobe.d/alooz-nested.conf
+}
+
+setup_backend() {
+  has_systemd && [[ -f /sys/fs/cgroup/cgroup.controllers ]] ||
+    die "This server cannot run LXC/KVM (no systemd or cgroup v2). Use a KVM VPS or dedicated server."
+  RC=0
+  try_step "Installing LXC/KVM packages" incus_packages
+  if (( RC == 0 )); then try_step "Creating disk pool (can take a while)" storage; fi
+  if (( RC == 0 )); then try_step "Setting up LXC/KVM engine" incus_setup; fi
+  if (( RC == 0 )) && ! has_vps; then try_step "Testing a real container" probe; fi
+  if (( RC != 0 )); then
+    if ! has_vps; then step "Cleaning up" drop_incus; fi
+    tail -n 25 "$LOG"
+    die "LXC/KVM could not be set up on this server. A container VPS usually cannot: use a KVM VPS or dedicated server."
+  fi
+  step "Enabling Docker and nested support" host_modules
+  if (( $(core_count) >= 2 )) && ! in_container; then step "Dedicating host CPU core" isolate_cpu; fi
 }
 
 fetch_code() {
   install -d "$APP"
-  curl -fsSL "$REPO_RAW/bot.py" -o "$APP/bot.py.new"
-  curl -fsSL "$REPO_RAW/install.sh" -o "$APP/install.sh.new"
+  local f here
+  here=$(cd "$(dirname "${BASH_SOURCE[0]:-/nonexistent}")" 2>/dev/null && pwd) || here=""
+  for f in bot.py install.sh; do
+    # use files lying next to this script, otherwise download from GitHub
+    if [[ -n $here && $here != "$APP" && -f $here/bot.py && -f $here/install.sh ]]; then cp "$here/$f" "$APP/$f.new"
+    else curl -fsSL "$REPO_RAW/$f" -o "$APP/$f.new"; fi
+  done
   python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$APP/bot.py.new"
   bash -n "$APP/install.sh.new"
   mv "$APP/bot.py.new" "$APP/bot.py"
@@ -240,9 +334,7 @@ full_install() {
   : >>"$LOG"
   step "Installing packages" packages
   step "Downloading ALOOZ bot" fetch_code
-  step "Dedicating host CPU core" isolate_cpu
-  step "Creating dedicated disk pool (can take a while)" storage
-  step "Setting up LXC/KVM engine" incus_setup
+  setup_backend
   step "Installing Python libraries" python_env
   step "Starting bot" service
   step "Waiting for bot to come online" check_online
@@ -256,7 +348,7 @@ bot_status() {
 }
 
 restart_all() {
-  step "Restarting disk pool" systemctl restart alooz-pool
+  if [[ -f /etc/systemd/system/alooz-pool.service ]]; then step "Restarting disk pool" systemctl restart alooz-pool; fi
   step "Restarting VPS engine" systemctl restart incus
   step "Restarting bot" systemctl restart "$SVC"
   step "Waiting for bot" check_online
@@ -265,35 +357,30 @@ restart_all() {
 vps_resources() {
   echo -e "${C}--- CPU ---${N}";  lscpu | grep -E '^(CPU\(s\)|Model name|Thread|Core)' ; uptime
   echo -e "${C}--- RAM ---${N}";  free -h
-  echo -e "${C}--- Disk ---${N}"; df -h /; vgs "$VG" || true
+  echo -e "${C}--- Disk ---${N}"; df -h /; vgs "$VG" 2>/dev/null || true
   echo -e "${C}--- VPS list ---${N}"; incus list -c nst4 || true
 }
 
 uninstall_all() {
-  local a
+  local a n
   warn "This removes the bot AND DELETES EVERY VPS created by it."
   ask a "Type DELETE to confirm:"
   [[ $a == DELETE ]] || { echo "Cancelled."; return 0; }
   systemctl disable --now "$SVC" 2>/dev/null || true
-  local n
   if [[ -f $DATA/db.json ]]; then
     for n in $(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))["vps"])' "$DATA/db.json"); do
-      incus delete "$n" --force || true
+      incus delete "$n" --force 2>/dev/null || true
     done
   fi
   incus profile delete alooz 2>/dev/null || true
-  local fp
-  for fp in $(incus image list -f csv -c f 2>/dev/null); do incus image delete "$fp" || true; done
+  for n in $(incus image list -f csv -c f 2>/dev/null); do incus image delete "$n" || true; done
   incus network delete aloozbr0 2>/dev/null || true
   incus storage delete alooz 2>/dev/null || true
-  systemctl disable alooz-pool 2>/dev/null || true
-  vgremove -fy "$VG" 2>/dev/null || true
-  local loop
-  for loop in $(losetup -j "$IMG" 2>/dev/null | cut -d: -f1); do pvremove -ffy "$loop" || true; losetup -d "$loop" || true; done
-  local u
-  for u in system.slice user.slice init.scope; do systemctl revert "$u" || true; done
+  drop_lvm
+  for n in system.slice user.slice init.scope; do systemctl revert "$n" || true; done
   rm -rf /etc/systemd/system/incus.service.d/alooz.conf /etc/systemd/system/$SVC.service \
-         /etc/systemd/system/alooz-pool.service /usr/local/bin/alooz "$APP" "$DATA" /etc/alooz
+         /etc/systemd/system/alooz-pool.service /usr/local/bin/alooz "$APP" "$DATA" /etc/alooz \
+         /etc/modules-load.d/alooz.conf /etc/modprobe.d/alooz-nested.conf
   systemctl daemon-reload
   systemctl restart incus 2>/dev/null || true
   ok "ALOOZ HOSTING removed."
