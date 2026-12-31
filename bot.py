@@ -759,7 +759,7 @@ echo ALOOZ_OK
 """
 
 async def ensure_docker(name):
-    out = await guest(name, "{ " + DOCKER_SETUP + "; } 2>&1", timeout=1500)
+    out = await guest(name, DOCKER_SETUP, timeout=1500)
     if "ALOOZ_OK" not in out:
         raise Fail("Docker could not run in this VPS:\n" + out[-900:])
 
@@ -1013,7 +1013,7 @@ async def install_tools(name):
     except Fail as e:
         error = str(e)[-700:]
         print(f"docker in {name}: {e}", flush=True)
-    out = await guest(name, "{ " + TOOLS_SETUP + "; } 2>&1", timeout=1800)
+    out = await guest(name, TOOLS_SETUP, timeout=1800)
     report = "\n".join(l for l in out.splitlines() if l.startswith(("Docker:", "LXC", "KVM:")))
     if not report:
         report = "Install did not finish:\n" + (out[-700:] or "(no output)")
