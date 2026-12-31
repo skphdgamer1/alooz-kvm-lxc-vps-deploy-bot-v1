@@ -48,6 +48,18 @@ def load_db():
     base = {"vps": {}, "admins": [], "maintenance": False, "audit": []}
     if DATA.exists():
         base.update(json.loads(DATA.read_text()))
+    # Records left by an older bot lack fields and would break every command.
+    # They are set aside under "legacy" (not deleted), after a backup of the file.
+    need = {"owner", "type", "os", "ram", "disk", "cpus", "ip", "ssh_port", "ports", "snaps"}
+    bad = [n for n, v in base["vps"].items() if not need <= v.keys()]
+    if bad:
+        backup = DATA.with_suffix(".bak")
+        shutil.copy2(DATA, backup)
+        for n in bad:
+            base.setdefault("legacy", {})[n] = base["vps"].pop(n)
+        print(f"Set aside incomplete records: {', '.join(bad)} (backup: {backup})", flush=True)
+    for v in base["vps"].values():
+        v.setdefault("suspended", False)
     return base
 
 DB = load_db()
