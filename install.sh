@@ -150,6 +150,18 @@ PY
   done
 }
 
+lvm_works() {
+  lvcreate -y -Wy -L 64M -n alooz-test "$VG" >/dev/null 2>&1 || return 1
+  lvremove -y "$VG/alooz-test" >/dev/null
+}
+
+lvm_fix_udev() { # some VPS kernels have no working udev: let LVM create device files itself
+  if lvm_works; then return 0; fi
+  [[ -f /etc/lvm/lvmlocal.conf && ! -f /etc/lvm/lvmlocal.conf.bak ]] && cp /etc/lvm/lvmlocal.conf /etc/lvm/lvmlocal.conf.bak
+  printf 'activation {\n  udev_sync = 0\n  udev_rules = 0\n  verify_udev_operations = 1\n}\n' >/etc/lvm/lvmlocal.conf
+  lvm_works
+}
+
 lvm_storage() {
   if ! vgs "$VG" >/dev/null 2>&1; then
     local free size loop
@@ -162,6 +174,7 @@ lvm_storage() {
     pvcreate -y "$loop"
     vgcreate "$VG" "$loop"
   fi
+  lvm_fix_udev || { echo "LVM cannot create volumes on this server."; return 1; }
   cat >/etc/systemd/system/alooz-pool.service <<EOF
 [Unit]
 Description=ALOOZ dedicated disk pool

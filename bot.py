@@ -322,7 +322,7 @@ systemctl restart ssh 2>/dev/null || systemctl restart sshd
 
 async def build(name, v, password):
     """Create the instance described by v. Deletes it again if anything fails."""
-    args = ["init", OS_LIST[v["os"]], name, "--profile", "alooz", "-d", f"root,size={v['disk']}GiB"]
+    args = ["init", OS_LIST[v["os"]], name, "--profile", "alooz", "--quiet", "-d", f"root,size={v['disk']}GiB"]
     if v["type"] == "kvm":
         args += ["--vm", "-c", "security.secureboot=false"]
     else:
