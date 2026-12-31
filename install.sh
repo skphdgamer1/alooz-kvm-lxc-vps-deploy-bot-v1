@@ -258,6 +258,7 @@ host_modules() { # Docker and nested virtualisation inside VPS
   printf '%s\n' overlay br_netfilter nf_nat ip_tables ip6_tables vhost_net vhost_vsock >/etc/modules-load.d/alooz.conf
   # takes effect after the next reboot if KVM is already in use
   printf 'options kvm_intel nested=1\noptions kvm_amd nested=1\n' >/etc/modprobe.d/alooz-nested.conf
+  systemctl restart incus # Incus only detects new modules when it starts
 }
 
 setup_backend() {
