@@ -774,7 +774,7 @@ echo ALOOZ_OK
 """
 
 async def ensure_docker(name):
-    out = await guest(name, "{ " + DOCKER_SETUP + "; } 2>&1", timeout=1500)
+    out = await guest(name, "{ " + DOCKER_SETUP + "\n} 2>&1", timeout=1500)
     if "ALOOZ_OK" not in out:
         raise Fail("Docker could not run in this VPS:\n" + out[-900:])
 
@@ -845,7 +845,7 @@ async def installpanel(ctx, name: str):
         raise Fail("Panel is already installed in this VPS.")
     port = (await open_same(name, v, 1, udp=False))[0]
     password = secrets.token_urlsafe(14)
-    out = await guest(name, "{ " + PANEL_SETUP + "; } 2>&1", str(port), PUBLIC_IP, secrets.token_hex(16),
+    out = await guest(name, "{ " + PANEL_SETUP + "\n} 2>&1", str(port), PUBLIC_IP, secrets.token_hex(16),
                       secrets.token_hex(16), password, timeout=1800)
     if "ALOOZ_OK" not in out:
         raise Fail("Panel install failed:\n" + out[-900:])
@@ -891,7 +891,7 @@ async def installwings(ctx, name: str):
     name, v = await running(ctx, name)
     await reply(ctx, "Installing Wings, please wait...")
     await ensure_docker(name)
-    out = await guest(name, "{ " + WINGS_SETUP + "; } 2>&1", timeout=900)
+    out = await guest(name, "{ " + WINGS_SETUP + "\n} 2>&1", timeout=900)
     if "ALOOZ_OK" not in out:
         raise Fail("Wings install failed:\n" + out[-900:])
     daemon, sftp = await open_same(name, v, 2, udp=False)
@@ -1028,7 +1028,7 @@ async def install_tools(name):
     except Fail as e:
         error = str(e)[-700:]
         print(f"docker in {name}: {e}", flush=True)
-    out = await guest(name, "{ " + TOOLS_SETUP + "; } 2>&1", timeout=1800)
+    out = await guest(name, "{ " + TOOLS_SETUP + "\n} 2>&1", timeout=1800)
     report = "\n".join(l for l in out.splitlines() if l.startswith(("Docker:", "LXC", "KVM:")))
     if not report:
         report = "Install did not finish:\n" + (out[-700:] or "(no output)")
