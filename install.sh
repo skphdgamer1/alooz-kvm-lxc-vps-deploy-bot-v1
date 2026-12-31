@@ -38,11 +38,6 @@ step() { # step "title" command... : spinner, one automatic retry, log on failur
 try_step() { set +e; SOFT=1 step "$@"; RC=$?; set -e; }
 
 has_systemd() { [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null; }
-in_container() {
-  if command -v systemd-detect-virt >/dev/null; then systemd-detect-virt -cq && return 0; fi
-  [[ -f /.dockerenv || -f /run/.containerenv ]] || grep -qaE 'container=|docker|lxc|kubepods' /proc/1/environ /proc/1/cgroup 2>/dev/null
-}
-core_count() { lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l; }
 cfg_get() { grep -m1 "^$1=" "$CONF" 2>/dev/null | cut -d= -f2- || true; }
 cfg_set() { local t; t=$(grep -v "^$1=" "$CONF" || true); ( umask 077; printf '%s\n%s=%s\n' "$t" "$1" "$2" >"$CONF" ); }
 has_vps() { [[ -f $DATA/db.json ]] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["vps"] else 1)' "$DATA/db.json"; }
@@ -118,36 +113,8 @@ incus_packages() {
   [[ $(dpkg --print-architecture) == arm64 ]] && extra="qemu-system-arm qemu-efi-aarch64"
   [[ -e /dev/kvm ]] || extra=""
   # shellcheck disable=SC2086
-  apt-get install -y -qq -o DPkg::Lock::Timeout=600 incus lvm2 iptables $extra
-}
-
-isolate_cpu() {
-  # Keep host processes on their own core(s) so VPS cores are never shared.
-  local host
-  host=$(python3 - <<'PY'
-import glob
-cores = {}
-for d in glob.glob('/sys/devices/system/cpu/cpu[0-9]*'):
-    n = int(d.rsplit('cpu', 1)[1])
-    try:
-        key = tuple(int(open(f'{d}/topology/{f}').read()) for f in ('physical_package_id', 'core_id'))
-    except OSError:
-        continue
-    cores.setdefault(key, []).append(n)
-groups = sorted(sorted(c) for c in cores.values())
-print(" ".join(map(str, sorted(x for g in groups[:1 if len(groups) <= 8 else 2] for x in g))))
-PY
-)
-  # Incus gets its own slice, otherwise VMs would be trapped on the host cores.
-  install -d /etc/systemd/system/incus.service.d
-  printf '[Service]\nSlice=alooz.slice\n' >/etc/systemd/system/incus.service.d/alooz.conf
-  systemctl daemon-reload
-  systemctl enable --now incus.socket
-  systemctl restart incus.service
-  local unit
-  for unit in system.slice user.slice init.scope; do
-    systemctl set-property "$unit" "AllowedCPUs=$host"
-  done
+  apt-get install -y -qq -o DPkg::Lock::Timeout=600 incus lxcfs lvm2 iptables $extra
+  systemctl enable --now lxcfs
 }
 
 lvm_works() {
@@ -288,7 +255,6 @@ setup_backend() {
     die "LXC/KVM could not be set up on this server. A container VPS usually cannot: use a KVM VPS or dedicated server."
   fi
   step "Enabling Docker and nested support" host_modules
-  if (( $(core_count) >= 2 )) && ! in_container; then step "Dedicating host CPU core" isolate_cpu; fi
 }
 
 fetch_code() {

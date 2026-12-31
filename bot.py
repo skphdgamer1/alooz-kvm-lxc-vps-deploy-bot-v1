@@ -40,8 +40,6 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$")
 PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]{0,80}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,30}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,200}$")
-RAM_RESERVE_MB = 1536
-VM_OVERHEAD_MB = 256
 
 # ---------------------------------------------------------------- database
 def load_db():
@@ -159,65 +157,13 @@ def log(ctx, action):
     DB["audit"] = (DB["audit"] + [f"{dt.datetime.utcnow():%m-%d %H:%M} {ctx.author.id} {action}"])[-200:]
     save()
 
-# ---------------------------------------------------------------- dedicated resources
-def physical_cores():
-    """Return one cpu-set per physical core, e.g. [[0,4],[1,5]]."""
-    cores = {}
-    for cpu in sorted(os.sched_getaffinity(0) | set(range(os.cpu_count()))):
-        base = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-        try:
-            key = ((base / "physical_package_id").read_text().strip(),
-                   (base / "core_id").read_text().strip())
-        except OSError:
-            key = ("0", str(cpu))
-        cores.setdefault(key, []).append(cpu)
-    return sorted(cores.values())
-
-# A one-core server cannot dedicate cores, so they are shared there.
-SHARED = len(physical_cores()) < 2
-
-def host_core_count(total):
-    return 1 if total <= 8 else 2
-
-def free_cores(skip=None):
-    cores = physical_cores()
-    if SHARED:
-        return cores
-    used = {c for n, v in DB["vps"].items() if n != skip for c in v["cpus"]}
-    return [c for c in cores[host_core_count(len(cores)):] if not used & set(c)]
-
-def pick_cpus(count, skip=None):
-    if SHARED:
-        if not 1 <= count <= os.cpu_count():
-            raise Fail(f"Cores must be 1-{os.cpu_count()}.")
-        return list(range(count))
-    free = free_cores(skip)
-    if count < 1 or count > len(free):
-        raise Fail(f"Only {len(free)} free dedicated core(s) left.")
-    return sorted(c for core in free[:count] for c in core)
-
-def cpu_spec(cpus):
-    # "3-3" form keeps a single number from being read as a core COUNT
-    return ",".join(f"{c}-{c}" for c in cpus)
-
-def total_ram_mb():
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemTotal"):
-            total = int(line.split()[1]) // 1024
-            try:  # inside a container, meminfo may show the whole host
-                total = min(total, int(Path("/sys/fs/cgroup/memory.max").read_text()) // 1048576)
-            except (OSError, ValueError):
-                pass
-            return total
-    return 0
-
-def ram_cost(v):
-    return v["ram"] * 1024 + (VM_OVERHEAD_MB if v["type"] == "kvm" else 0)
-
-def free_ram_mb(skip=None):
-    used = sum(ram_cost(v) for n, v in DB["vps"].items() if n != skip)
-    total = total_ram_mb()
-    return total - min(RAM_RESERVE_MB, max(512, total // 5)) - used
+# ---------------------------------------------------------------- resource helpers
+def pick_cpus(count):
+    """Cores are counted only; they are not pinned to physical cores anymore."""
+    top = os.cpu_count() or 1
+    if not 1 <= count <= top:
+        raise Fail(f"Cores must be 1-{top}.")
+    return list(range(count))
 
 async def free_disk_gb():
     if STORAGE == "dir":
@@ -250,14 +196,10 @@ def next_port():
     raise Fail("No free port left.")
 
 async def apply_limits(name, v):
-    cpu = len(v["cpus"]) if SHARED else cpu_spec(v["cpus"])
-    await incus("config", "set", name, f"limits.cpu={cpu}")
+    await incus("config", "set", name, f"limits.cpu={len(v['cpus'])}")
     await incus("config", "set", name, f"limits.memory={v['ram']}GiB")
     if v["type"] == "lxc":
         await incus("config", "set", name, "limits.memory.swap=false")
-        # memory.min: the kernel may never reclaim this RAM from the container
-        await incus("config", "set", name, "raw.lxc",
-                    f"lxc.cgroup2.memory.min={v['ram'] * 1024 ** 3}")
 
 async def docker_ready(name):
     """Settings an LXC VPS needs to run Docker (Pterodactyl) and its own containers."""
@@ -290,18 +232,6 @@ async def power_on(name):
             return
         await asyncio.sleep(3)
     raise Fail("VPS started but did not become ready.")
-
-async def lock_vm_ram(name):
-    """Try to pin all VM RAM into physical memory. Returns True on success."""
-    try:
-        await incus("config", "set", name, "raw.qemu=-overcommit mem-lock=on")
-        await power_on(name)
-        return True
-    except Fail:
-        await incus("stop", name, "--force", check=False)
-        await incus("config", "unset", name, "raw.qemu")
-        await power_on(name)
-        return False
 
 SSH_SETUP = r'''
 set -e
@@ -337,11 +267,7 @@ async def build(name, v, password):
             if v.get("nested"):
                 await set_nested(name, True)
         await incus("config", "set", name, "boot.autostart=true")
-        locked = False
-        if v["type"] == "kvm":
-            locked = await lock_vm_ram(name)
-        else:
-            await power_on(name)
+        await power_on(name)
         out = await guest(name, SSH_SETUP + "echo ALOOZ_OK", password, timeout=900)
         if "ALOOZ_OK" not in out:
             raise Fail("SSH setup failed:\n" + out[-900:])
@@ -364,9 +290,7 @@ def login_text(name, v, password):
             f"**SSH:** `ssh root@{PUBLIC_IP} -p {v['ssh_port']}`\n**Password:** ||{password}||")
 
 def cores_of(v):
-    if SHARED:
-        return len(v["cpus"])
-    return sum(1 for core in physical_cores() if set(core) & set(v["cpus"]))
+    return len(v["cpus"])
 
 async def dm(user_id, text):
     try:
@@ -381,6 +305,10 @@ class Alooz(commands.Bot):
     async def setup_hook(self):
         await self.tree.sync()
         expiry_watch.start()
+        if AUTO_TOOLS:
+            task = asyncio.create_task(backfill_tools())
+            TOOL_TASKS.add(task)
+            task.add_done_callback(TOOL_TASKS.discard)
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -452,8 +380,8 @@ async def myvps(ctx):
 @cmd("info", "Plan, status and expiry of a VPS")
 async def info(ctx, name: str):
     name, v = vps_of(ctx, name, allow_suspended=True)
-    await reply(ctx, f"Type: {v['type']}\nOS: {v['os']}\nRAM: {v['ram']}GB dedicated\n"
-                f"Cores: {cores_of(v)} {'shared' if SHARED else 'dedicated'} (threads {v['cpus']})\n"
+    await reply(ctx, f"Type: {v['type']}\nOS: {v['os']}\nRAM: {v['ram']}GB\n"
+                f"Cores: {cores_of(v)} (threads {v['cpus']})\n"
                 f"Disk: {v['disk']}GB {disk_word()}\n"
                 f"State: {await state(name)}\nSuspended: {v.get('suspended', False)}\n"
                 f"Expires: {v.get('expires') or 'never'}\nOwner: <@{v['owner']}>", name, private=True)
@@ -515,6 +443,7 @@ async def reinstall(ctx, name: str, confirm: str, os_name: str = ""):
         await incus("delete", name, "--force", check=False)
         v["os"] = os_name
         v["snaps"] = []
+        v.pop("tools_ok", None)
         password = secrets.token_urlsafe(14)
         await build(name, v, password)
         log(ctx, f"reinstall {name}")
@@ -713,17 +642,48 @@ async def gameports(ctx, name: str, count: int = 1):
                 "\n".join(f"`{PUBLIC_IP}:{p}`" for p in opened), name)
 
 DOCKER_SETUP = r"""
-set -e
-command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl; } || dnf install -y -q curl
-command -v docker >/dev/null || curl -fsSL https://get.docker.com | CHANNEL=stable sh >/tmp/docker-install.log 2>&1 \
-  || { tail -n 20 /tmp/docker-install.log; exit 1; }
-systemctl enable --now docker >/dev/null 2>&1
-docker run --rm hello-world >/dev/null
+log=/tmp/docker-install.log; : >$log
+for i in $(seq 1 30); do getent hosts download.docker.com >/dev/null 2>&1 && break; sleep 2; done
+if ! command -v docker >/dev/null; then
+  if command -v apt-get >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    A="apt-get -o DPkg::Lock::Timeout=600"
+    dpkg --configure -a >>$log 2>&1
+    $A update -qq >>$log 2>&1
+    $A install -y -qq curl ca-certificates iptables >>$log 2>&1
+  else
+    dnf install -y -q curl >>$log 2>&1
+  fi
+  # official script first (two tries), then the distribution's own package
+  for try in 1 2; do
+    curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh >>$log 2>&1
+    command -v docker >/dev/null && break
+    sleep 10
+  done
+  if ! command -v docker >/dev/null; then
+    if command -v apt-get >/dev/null; then $A install -y -qq docker.io >>$log 2>&1
+    else dnf install -y -q moby-engine >>$log 2>&1; fi
+  fi
+fi
+command -v docker >/dev/null || { tail -n 15 $log; exit 1; }
+systemctl enable docker >/dev/null 2>&1
+systemctl start docker >>$log 2>&1
+works() { docker run --rm hello-world >>$log 2>&1; }
+if ! works && [ -x /usr/sbin/iptables-legacy ]; then  # kernels without nftables
+  update-alternatives --set iptables /usr/sbin/iptables-legacy >>$log 2>&1
+  systemctl reset-failed docker; systemctl restart docker >>$log 2>&1
+fi
+# last resort for kernels without overlayfs; never changes a Docker that already holds images
+if ! works && [ ! -e /etc/docker/daemon.json ] && [ -z "$(docker images -q 2>/dev/null)" ]; then
+  mkdir -p /etc/docker; echo '{"storage-driver":"vfs"}' >/etc/docker/daemon.json
+  systemctl reset-failed docker; systemctl restart docker >>$log 2>&1
+fi
+works || { tail -n 8 $log; journalctl -u docker -n 8 --no-pager; exit 1; }
 echo ALOOZ_OK
 """
 
 async def ensure_docker(name):
-    out = await guest(name, "{ " + DOCKER_SETUP + "; } 2>&1", timeout=1500)
+    out = await guest(name, "{ " + DOCKER_SETUP + "\n} 2>&1", timeout=1500)
     if "ALOOZ_OK" not in out:
         raise Fail("Docker could not run in this VPS:\n" + out[-900:])
 
@@ -794,7 +754,7 @@ async def installpanel(ctx, name: str):
         raise Fail("Panel is already installed in this VPS.")
     port = (await open_same(name, v, 1, udp=False))[0]
     password = secrets.token_urlsafe(14)
-    out = await guest(name, "{ " + PANEL_SETUP + "; } 2>&1", str(port), PUBLIC_IP, secrets.token_hex(16),
+    out = await guest(name, "{ " + PANEL_SETUP + "\n} 2>&1", str(port), PUBLIC_IP, secrets.token_hex(16),
                       secrets.token_hex(16), password, timeout=1800)
     if "ALOOZ_OK" not in out:
         raise Fail("Panel install failed:\n" + out[-900:])
@@ -840,7 +800,7 @@ async def installwings(ctx, name: str):
     name, v = await running(ctx, name)
     await reply(ctx, "Installing Wings, please wait...")
     await ensure_docker(name)
-    out = await guest(name, "{ " + WINGS_SETUP + "; } 2>&1", timeout=900)
+    out = await guest(name, "{ " + WINGS_SETUP + "\n} 2>&1", timeout=900)
     if "ALOOZ_OK" not in out:
         raise Fail("Wings install failed:\n" + out[-900:])
     daemon, sftp = await open_same(name, v, 2, udp=False)
@@ -935,7 +895,7 @@ async def ensure_tools(name):
     async with TOOL_LOCKS.setdefault(name, asyncio.Lock()):
         await auto_nested(name)
         report = await guest(name, TOOLS_CHECK)
-        missing = "Docker: no" in report or "LXC (incus): no" in report
+        missing = "Docker: yes" not in report or "LXC (incus): yes" not in report
         if "KVM: no" in report and "yes" in await guest(name, "[ -e /dev/kvm ] && echo yes"):
             missing = True
         return await install_tools(name) if missing else report
@@ -944,10 +904,24 @@ async def tools_later(name, user_id):
     """Runs after deploy, so the command does not have to wait for it."""
     try:
         report = await ensure_tools(name)
-        await dm(user_id, f"Tools in `{name}` are ready:\n{report}")
+        ready = "Docker: yes" in report and "LXC (incus): yes" in report
+        if ready and name in DB["vps"]:
+            DB["vps"][name]["tools_ok"] = True
+            save()
+        head = "are ready" if ready else "are NOT fully installed"
+        await dm(user_id, f"Tools in `{name}` {head}:\n{report}")
     except Exception as e:  # background task: report instead of losing the error
         print(f"tools in {name}: {e!r}", flush=True)
         await dm(user_id, f"Tool install in `{name}` failed. Run `devtools {name}` to try again.")
+
+async def backfill_tools():
+    await bot.wait_until_ready()
+    for name, v in list(DB["vps"].items()):
+        # VPS that would need a restart are left for their owner to run devtools
+        if v.get("tools_ok") or v.get("suspended") or (v["type"] == "lxc" and "nested" not in v):
+            continue
+        if name in DB["vps"] and await state(name) == "RUNNING":
+            await tools_later(name, v["owner"])  # one at a time, to spare the host
 
 def start_tools(name, user_id):
     if AUTO_TOOLS:
@@ -957,12 +931,17 @@ def start_tools(name, user_id):
 
 async def install_tools(name):
     """Install Docker, LXC and (when /dev/kvm exists) KVM. Returns a short report."""
+    error = ""
     try:
         await ensure_docker(name)
     except Fail as e:
+        error = str(e)[-700:]
         print(f"docker in {name}: {e}", flush=True)
-    out = await guest(name, "{ " + TOOLS_SETUP + "; } 2>&1", timeout=1800)
-    return "\n".join(l for l in out.splitlines() if l.startswith(("Docker:", "LXC", "KVM:")))
+    out = await guest(name, "{ " + TOOLS_SETUP + "\n} 2>&1", timeout=1800)
+    report = "\n".join(l for l in out.splitlines() if l.startswith(("Docker:", "LXC", "KVM:")))
+    if not report:
+        report = "Install did not finish:\n" + (out[-700:] or "(no output)")
+    return f"{report}\n{error}".strip()
 
 SSHX_START = r"""
 command -v curl >/dev/null || apt-get install -y -qq curl || dnf install -y -q curl
@@ -1072,20 +1051,17 @@ async def create(ctx, member: discord.User, name: str, vps_type: str, ram_gb: in
              "cpus": pick_cpus(cores), "ip": next_ip(), "ssh_port": next_port(), "ports": {},
              "snaps": [], "suspended": False,
              "expires": (dt.date.today() + dt.timedelta(days=days)).isoformat() if days else ""}
-        if ram_cost(v) > free_ram_mb():
-            raise Fail(f"Not enough dedicated RAM. Free: {max(free_ram_mb(), 0) / 1024:.1f}GB")
         need = disk_gb + (12 if vps_type == "kvm" else 11)  # + image cache
         if await free_disk_gb() < need:
             raise Fail(f"Not enough dedicated disk. Free: {await free_disk_gb():.0f}GB, need {need}GB")
         await reply(ctx, f"Deploying `{name}`... this can take a few minutes.")
         password = secrets.token_urlsafe(14)
-        locked = await build(name, v, password)
+        await build(name, v, password)
         DB["vps"][name] = v
         log(ctx, f"create {name}")
     sent = await dm(member.id, login_text(name, v, password))
     start_tools(name, member.id)
-    note = "" if vps_type == "lxc" else f"\nRAM locked in memory: {'yes' if locked else 'no (reserved by the bot only)'}"
-    msg = f"`{name}` deployed for {member.mention}.{note}"
+    msg = f"`{name}` deployed for {member.mention}."
     if not sent:
         msg += "\nMember DMs are closed: they should open DMs and run resetpass."
     await reply(ctx, msg)
@@ -1110,9 +1086,7 @@ async def resize(ctx, name: str, ram_gb: int, cores: int, disk_gb: int):
     async with LOCK:
         if ram_gb < 1 or disk_gb < v["disk"]:
             raise Fail("RAM 1GB+, and disk cannot shrink.")
-        new = dict(v, ram=ram_gb, disk=disk_gb, cpus=pick_cpus(cores, skip=name))
-        if ram_cost(new) > free_ram_mb(skip=name):
-            raise Fail("Not enough dedicated RAM.")
+        new = dict(v, ram=ram_gb, disk=disk_gb, cpus=pick_cpus(cores))
         if disk_gb - v["disk"] > await free_disk_gb():
             raise Fail("Not enough dedicated disk.")
         was_on = await state(name) == "RUNNING"
@@ -1181,13 +1155,10 @@ async def listvps(ctx):
 async def uservps(ctx, member: discord.User):
     await reply(ctx, await table([(n, v) for n, v in DB["vps"].items() if v["owner"] == member.id]), private=True)
 
-@cmd("resources", "Admin: free dedicated RAM, cores and disk")
+@cmd("resources", "Admin: host cores, storage and free disk")
 @admin()
 async def resources(ctx):
-    cores = physical_cores()
-    await reply(ctx, f"CPU {'shared' if SHARED else 'dedicated'}, storage {STORAGE}\n"
-                f"Cores free: {len(free_cores())}/{len(cores) - (0 if SHARED else host_core_count(len(cores)))}\n"
-                f"RAM free: {max(free_ram_mb(), 0) / 1024:.1f}GB of {total_ram_mb() / 1024:.1f}GB\n"
+    await reply(ctx, f"CPU cores: {os.cpu_count()}\nStorage: {STORAGE}\n"
                 f"Disk free in pool: {await free_disk_gb():.0f}GB\n"
                 f"KVM: {'yes' if Path('/dev/kvm').exists() else 'no'}", private=True)
 
